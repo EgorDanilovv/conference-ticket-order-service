@@ -3,6 +3,22 @@ __pycache__/
 *.py[cod]
 *$py.class
 
+# База демо (SQLite и её служебные файлы WAL)
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Секреты и локальные настройки
+.env
+
+# IDE и система
+.idea/
+.vscode/
+.DS_Store
+
+# Архивы
+*.zip
 # C extensions
 *.so
 
