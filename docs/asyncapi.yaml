@@ -1,0 +1,238 @@
+asyncapi: 2.6.0
+info:
+  title: Ticket & Order Service events
+  version: 1.0.0
+  description: |
+    События сервиса. Доставка at-least-once: событие пишется в таблицу outbox в одной транзакции с изменением данных,
+    воркер публикует его в шину. Потребитель дедуплицирует по `event_id` (таблица inbox).
+    Внутри сервиса модули Orders и Ticketing общаются только этими событиями. Во внешний брокер
+    (exchange `conference.events`, тип topic, routing key = тип события) события уходят при заданном RABBIT_URL.
+defaultContentType: application/json
+channels:
+  OrderPlaced:
+    description: Заказ оформлен. Публикует Orders. Потребители Notifications, Analytics.
+    publish: {message: {$ref: '#/components/messages/OrderPlaced'}}
+  ReservationCreated:
+    description: Места зарезервированы под неоплаченный заказ.
+    publish: {message: {$ref: '#/components/messages/ReservationEvent'}}
+  ReservationReleased:
+    description: Резерв освобождён (reason expired или cancelled). Потребитель Catalog (квота).
+    publish: {message: {$ref: '#/components/messages/ReservationEvent'}}
+  OrderExpired:
+    description: Срок оплаты истёк.
+    publish: {message: {$ref: '#/components/messages/OrderRef'}}
+  OrderCancelled:
+    description: Заказ отменён покупателем до оплаты.
+    publish: {message: {$ref: '#/components/messages/OrderRef'}}
+  InvoiceIssued:
+    description: Счёт на организацию выставлен.
+    publish: {message: {$ref: '#/components/messages/OrderRef'}}
+  PaymentConfirmed:
+    description: Оплата подтверждена. Публикует Orders, потребитель Ticketing (выпуск ровно quantity билетов).
+    publish: {message: {$ref: '#/components/messages/PaymentConfirmed'}}
+  PaymentUnderReview:
+    description: Платёж передан на разбор поддержке (amount_mismatch, reservation_released, duplicate_payment).
+    publish: {message: {$ref: '#/components/messages/PaymentRef'}}
+  PaymentResolved:
+    description: Поддержка разобрала платёж (decision issue_tickets или refund).
+    publish: {message: {$ref: '#/components/messages/PaymentRef'}}
+  TicketsIssued:
+    description: Билеты выпущены. Публикует Ticketing. Потребители Notifications, Access, Analytics.
+    publish: {message: {$ref: '#/components/messages/TicketsIssued'}}
+  InvitationSent:
+    description: Приглашение отправлено. Потребитель Notifications.
+    publish: {message: {$ref: '#/components/messages/InvitationEvent'}}
+  InvitationRevoked:
+    description: Приглашение отозвано.
+    publish: {message: {$ref: '#/components/messages/InvitationEvent'}}
+  InvitationExpired:
+    description: Срок приглашения истёк.
+    publish: {message: {$ref: '#/components/messages/InvitationEvent'}}
+  TicketAssigned:
+    description: Билет назначен владельцу. Потребитель Access выдаёт права.
+    publish: {message: {$ref: '#/components/messages/TicketAssigned'}}
+  AssignmentRevoked:
+    description: Прежний владелец потерял билет. Потребитель Access закрывает права.
+    publish: {message: {$ref: '#/components/messages/TicketRef'}}
+  ParticipantReplaced:
+    description: Участник заменён (manual=true для замены поддержкой).
+    publish: {message: {$ref: '#/components/messages/TicketRef'}}
+  RefundRequested:
+    description: Запрошен возврат билета.
+    publish: {message: {$ref: '#/components/messages/RefundEvent'}}
+  RefundRejected:
+    description: Возврат отклонён.
+    publish: {message: {$ref: '#/components/messages/RefundEvent'}}
+  RefundApproved:
+    description: Возврат одобрен. Публикует Ticketing, потребитель Orders (возврат денег у провайдера).
+    publish: {message: {$ref: '#/components/messages/RefundEvent'}}
+  TicketRefunded:
+    description: Билет аннулирован после одобренного возврата. Потребитель Access закрывает права.
+    publish: {message: {$ref: '#/components/messages/TicketRef'}}
+  RefundExecuted:
+    description: Деньги возвращены. Публикует Orders, потребитель Ticketing (RefundCase становится EXECUTED).
+    publish: {message: {$ref: '#/components/messages/RefundExecuted'}}
+  TicketUsed:
+    description: Билет использован (проход на площадку). Публикует Access, принимается через POST /internal/events.
+    subscribe: {message: {$ref: '#/components/messages/TicketUsed'}}
+components:
+  schemas:
+    Envelope:
+      type: object
+      required: [event_id, type, schema_version, occurred_at, payload]
+      properties:
+        event_id: {type: string, format: uuid}
+        type: {type: string}
+        schema_version: {type: integer, example: 1}
+        occurred_at: {type: string, format: date-time}
+        payload: {type: object}
+  messages:
+    OrderPlaced:
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - properties:
+              payload:
+                type: object
+                properties:
+                  order_id: {type: string}
+                  buyer_account_id: {type: string}
+                  organization: {type: string, nullable: true}
+                  edition_id: {type: string}
+                  tariff_id: {type: string}
+                  quantity: {type: integer}
+                  unit_price_minor: {type: integer}
+                  total_minor: {type: integer}
+    ReservationEvent:
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - properties:
+              payload:
+                type: object
+                properties:
+                  order_id: {type: string}
+                  quantity: {type: integer}
+                  quota_key: {type: string}
+                  reason: {type: string, enum: [expired, cancelled]}
+    OrderRef:
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - properties: {payload: {type: object, properties: {order_id: {type: string}}}}
+    PaymentRef:
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - properties:
+              payload:
+                type: object
+                properties:
+                  payment_id: {type: string}
+                  order_id: {type: string}
+                  reason: {type: string}
+                  decision: {type: string}
+    PaymentConfirmed:
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - properties:
+              payload:
+                type: object
+                properties:
+                  order_id: {type: string}
+                  payment_id: {type: string}
+                  buyer_account_id: {type: string}
+                  organization: {type: string, nullable: true}
+                  edition_id: {type: string}
+                  tariff_id: {type: string}
+                  kind: {type: string}
+                  quantity: {type: integer}
+                  unit_price_minor: {type: integer}
+                  currency: {type: string}
+                  manual: {type: boolean}
+    TicketsIssued:
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - properties:
+              payload:
+                type: object
+                properties:
+                  order_id: {type: string}
+                  buyer_account_id: {type: string}
+                  quantity: {type: integer}
+                  ticket_ids: {type: array, items: {type: string}}
+    InvitationEvent:
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - properties:
+              payload:
+                type: object
+                properties:
+                  invitation_id: {type: string}
+                  order_id: {type: string}
+                  ticket_id: {type: string, nullable: true}
+                  invitee_contact: {type: string}
+    TicketAssigned:
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - properties:
+              payload:
+                type: object
+                properties:
+                  ticket_id: {type: string}
+                  order_id: {type: string}
+                  owner_account_id: {type: string}
+                  invitation_id: {type: string}
+    TicketRef:
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - properties:
+              payload:
+                type: object
+                properties:
+                  ticket_id: {type: string}
+                  order_id: {type: string}
+                  previous_owner_account_id: {type: string, nullable: true}
+                  owner_account_id: {type: string, nullable: true}
+                  manual: {type: boolean}
+    RefundEvent:
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - properties:
+              payload:
+                type: object
+                properties:
+                  refund_case_id: {type: string}
+                  ticket_id: {type: string}
+                  order_id: {type: string}
+                  amount_minor: {type: integer}
+                  currency: {type: string}
+    RefundExecuted:
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - properties:
+              payload:
+                type: object
+                properties:
+                  refund_id: {type: string}
+                  refund_case_id: {type: string, nullable: true}
+                  ticket_id: {type: string, nullable: true}
+                  order_id: {type: string}
+                  amount_minor: {type: integer}
+    TicketUsed:
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - properties:
+              payload:
+                type: object
+                required: [ticket_id]
+                properties:
+                  ticket_id: {type: string}
