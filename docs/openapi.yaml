@@ -1,0 +1,329 @@
+openapi: 3.0.3
+info:
+  title: Ticket & Order Service API
+  version: 1.0.0
+  description: |
+    Заказы, оплата, билеты и места платформы конференций (R05-R11).
+    Идентификация в демо заменена заголовками (заглушка Identity):
+    `X-Account-Id` (обязателен), `X-Account-Email`, `X-Role` (`participant` по умолчанию или `support`),
+    `X-Organization` (название организации в URL-кодировке).
+    Ошибки возвращаются как `application/problem+json`. Чужие заказы, билеты и приглашения отвечают `404`.
+servers:
+  - url: http://localhost:8000
+components:
+  parameters:
+    AccountId: {name: X-Account-Id, in: header, required: true, schema: {type: string}}
+    AccountEmail: {name: X-Account-Email, in: header, schema: {type: string}}
+    Role: {name: X-Role, in: header, schema: {type: string, enum: [participant, support]}}
+    Organization: {name: X-Organization, in: header, schema: {type: string}, description: URL-кодированное название организации}
+    IdempotencyKey: {name: Idempotency-Key, in: header, schema: {type: string}, description: Повтор с тем же ключом возвращает прежний ответ}
+    Id: {name: id, in: path, required: true, schema: {type: string}}
+  responses:
+    Problem:
+      description: Ошибка
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+  schemas:
+    Problem:
+      type: object
+      required: [title, status]
+      properties:
+        type: {type: string}
+        title: {type: string}
+        status: {type: integer}
+        detail: {type: string}
+        code: {type: string, description: "Машинный код: quota_exhausted, no_free_seat, ticket_used"}
+    PlaceOrder:
+      type: object
+      required: [edition_id, tariff_id, quantity]
+      properties:
+        edition_id: {type: string, example: conf-2026}
+        tariff_id: {type: string, example: offline}
+        quantity: {type: integer, minimum: 1, maximum: 100}
+        organization: {type: string, nullable: true, description: Название организации, нужно для счёта}
+    PaymentSummary:
+      type: object
+      properties:
+        id: {type: string}
+        status: {type: string, enum: [NEW, PENDING, CONFIRMED, UNDER_REVIEW, FAILED, REFUND_PENDING, REFUNDED]}
+        provider_payment_id: {type: string, nullable: true}
+        pay_url: {type: string, nullable: true}
+        review_reason: {type: string, nullable: true}
+    Order:
+      type: object
+      properties:
+        id: {type: string}
+        status: {type: string, enum: [AWAITING_PAYMENT, PAID, EXPIRED, CANCELLED]}
+        edition_id: {type: string}
+        tariff_id: {type: string}
+        kind: {type: string, enum: [online, offline]}
+        quantity: {type: integer}
+        unit_price_minor: {type: integer, description: Цена за место на момент оформления, в копейках}
+        total_minor: {type: integer}
+        currency: {type: string}
+        organization: {type: string, nullable: true}
+        invoice_number: {type: string, nullable: true}
+        pay_before: {type: string, format: date-time, description: Срок оплаты и резерва}
+        payment: {$ref: '#/components/schemas/PaymentSummary'}
+    Webhook:
+      type: object
+      required: [event_id, provider_payment_id, status]
+      properties:
+        event_id: {type: string, description: Ключ идемпотентности сообщения}
+        provider_payment_id: {type: string}
+        status: {type: string, enum: [pending, succeeded, failed]}
+        amount_minor: {type: integer}
+        currency: {type: string}
+    Ticket:
+      type: object
+      properties:
+        id: {type: string}
+        order_id: {type: string}
+        status: {type: string, enum: [ISSUED, ASSIGNED, USED, REFUNDED]}
+        owner_account_id: {type: string, nullable: true}
+        buyer_account_id: {type: string}
+        kind: {type: string}
+        price_minor: {type: integer}
+        currency: {type: string}
+        used_at: {type: string, nullable: true}
+        version: {type: integer}
+    Invitation:
+      type: object
+      properties:
+        id: {type: string}
+        order_id: {type: string}
+        ticket_id: {type: string, nullable: true, description: Заполнено для приглашения под конкретное место (замена)}
+        invitee_contact: {type: string}
+        status: {type: string, enum: [SENT, ACCEPTED, REVOKED, EXPIRED]}
+        expires_at: {type: string, format: date-time}
+    RefundCase:
+      type: object
+      properties:
+        id: {type: string}
+        ticket_id: {type: string}
+        order_id: {type: string}
+        status: {type: string, enum: [REQUESTED, APPROVED, EXECUTED, REJECTED], description: "APPROVED: доступ закрыт, деньги ещё возвращаются"}
+        amount_minor: {type: integer}
+        currency: {type: string}
+        reason: {type: string, nullable: true}
+        decision_reason: {type: string, nullable: true}
+paths:
+  /health:
+    get:
+      summary: Проверка работоспособности
+      responses: {'200': {description: OK}}
+  /orders:
+    post:
+      summary: Оформить заказ (R05-R07), зарезервировать места и создать платёж у провайдера
+      description: |
+        Цена фиксируется на момент оформления. Если провайдер недоступен, заказ и резерв сохраняются,
+        `payment.status` = `NEW`; платёж можно создать позже через `POST /orders/{id}/payment`.
+      parameters:
+        - {$ref: '#/components/parameters/AccountId'}
+        - {$ref: '#/components/parameters/Organization'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/PlaceOrder'}}}
+      responses:
+        '201': {description: Заказ создан, content: {application/json: {schema: {$ref: '#/components/schemas/Order'}}}}
+        '422': {description: "Неверные данные или квота исчерпана (code=quota_exhausted)", content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+        '503': {description: Catalog недоступен}
+    get:
+      summary: Мои заказы и заказы моей организации
+      parameters: [{$ref: '#/components/parameters/AccountId'}, {$ref: '#/components/parameters/Organization'}]
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Order'}}}}}
+  /orders/{id}:
+    get:
+      summary: Состояние заказа, срок оплаты и платежа
+      parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/AccountId'}, {$ref: '#/components/parameters/Organization'}]
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Order'}}}}
+        '404': {$ref: '#/components/responses/Problem'}
+  /orders/{id}/payment:
+    post:
+      summary: Создать платёж заново (после сбоя провайдера или неудачной оплаты)
+      parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/AccountId'}, {$ref: '#/components/parameters/Organization'}]
+      responses:
+        '200': {description: Платёж создан, content: {application/json: {schema: {$ref: '#/components/schemas/Order'}}}}
+        '409': {description: Заказ уже не ожидает оплаты}
+        '503': {description: Провайдер недоступен}
+  /orders/{id}/invoice:
+    post:
+      summary: Выставить счёт на организацию (R06)
+      parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/AccountId'}, {$ref: '#/components/parameters/Organization'}]
+      responses:
+        '200': {description: Счёт}
+        '422': {description: Заказ оформлен не на организацию}
+  /orders/{id}/cancel:
+    post:
+      summary: Отменить неоплаченный заказ, резерв освобождается
+      parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/AccountId'}, {$ref: '#/components/parameters/Organization'}]
+      responses:
+        '200': {description: Заказ отменён}
+        '409': {description: Заказ уже оплачен или закрыт}
+  /payments/webhook:
+    post:
+      summary: Webhook платёжного провайдера (R08)
+      description: |
+        Идемпотентен по `event_id`. Повтор возвращает `duplicate`; запоздавшее `pending` или `failed` после успеха
+        возвращает `ignored`. Несовпадение суммы или оплата после освобождения резерва переводит платёж в `UNDER_REVIEW`.
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/Webhook'}}}
+      responses:
+        '200':
+          description: "result: confirmed, duplicate, ignored, pending_noted, failed_recorded, under_review, unknown_payment"
+          content: {application/json: {schema: {type: object, properties: {result: {type: string}}}}}
+        '422': {$ref: '#/components/responses/Problem'}
+  /orders/{id}/tickets:
+    get:
+      summary: Билеты заказа и число свободных мест
+      parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/AccountId'}, {$ref: '#/components/parameters/Organization'}]
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {type: object, properties: {order_id: {type: string}, free_seats: {type: integer}, tickets: {type: array, items: {$ref: '#/components/schemas/Ticket'}}}}}}}
+  /me/tickets:
+    get:
+      summary: Мои личные билеты (кабинет участника)
+      parameters: [{$ref: '#/components/parameters/AccountId'}]
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Ticket'}}}}}
+  /tickets/{id}:
+    get:
+      summary: Билет (виден покупателю заказа и владельцу)
+      parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/AccountId'}, {$ref: '#/components/parameters/Organization'}]
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Ticket'}}}}
+        '404': {$ref: '#/components/responses/Problem'}
+  /orders/{id}/invitations:
+    post:
+      summary: Пригласить человека на одно из оплаченных мест (R09)
+      description: Приглашение не резервирует место, оно достаётся тому, кто принял первым.
+      parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/AccountId'}, {$ref: '#/components/parameters/Organization'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [invitee_contact], properties: {invitee_contact: {type: string, example: employee@company.test}}}}}
+      responses:
+        '201': {description: Приглашение отправлено, content: {application/json: {schema: {$ref: '#/components/schemas/Invitation'}}}}
+        '409': {description: Билеты ещё не выпущены или такое приглашение уже есть}
+  /invitations/{id}:
+    get:
+      summary: Приглашение (видно покупателю и приглашённому)
+      parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/AccountId'}, {$ref: '#/components/parameters/AccountEmail'}, {$ref: '#/components/parameters/Organization'}]
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Invitation'}}}}
+  /invitations/{id}/accept:
+    post:
+      summary: Принять приглашение в своём аккаунте и получить личный билет (R09)
+      parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/AccountId'}, {$ref: '#/components/parameters/AccountEmail'}]
+      responses:
+        '200': {description: Билет назначен, content: {application/json: {schema: {$ref: '#/components/schemas/Ticket'}}}}
+        '403': {description: Приглашение отправлено на другой контакт}
+        '409': {description: "Нет свободного места (code=no_free_seat), приглашение уже принято или отозвано"}
+        '410': {description: Срок приглашения истёк}
+  /invitations/{id}/revoke:
+    post:
+      summary: Отозвать непринятое приглашение (R10)
+      parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/AccountId'}, {$ref: '#/components/parameters/Organization'}]
+      responses:
+        '200': {description: Приглашение отозвано}
+        '409': {description: Приглашение уже не в статусе SENT}
+  /tickets/{id}/replace:
+    post:
+      summary: Заменить участника до использования билета (R10)
+      description: Прежний владелец сразу теряет доступ, место закрепляется за новым приглашением.
+      parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/AccountId'}, {$ref: '#/components/parameters/Organization'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [invitee_contact], properties: {invitee_contact: {type: string}}}}}
+      responses:
+        '201': {description: Новое приглашение, content: {application/json: {schema: {$ref: '#/components/schemas/Invitation'}}}}
+        '409': {description: "Билет уже использован (code=ticket_used), замена через поддержку"}
+  /tickets/{id}/refund-requests:
+    post:
+      summary: Запросить возврат по отдельному билету (R11)
+      parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/AccountId'}, {$ref: '#/components/parameters/Organization'}]
+      requestBody:
+        content: {application/json: {schema: {type: object, properties: {reason: {type: string}}}}}
+      responses:
+        '201': {description: Запрос создан, content: {application/json: {schema: {$ref: '#/components/schemas/RefundCase'}}}}
+        '409': {description: Возврат по билету уже идёт}
+  /refund-cases/{id}:
+    get:
+      summary: Решение и состояние возврата
+      parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/AccountId'}, {$ref: '#/components/parameters/Organization'}]
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/RefundCase'}}}}
+  /support/payments:
+    get:
+      summary: Платежи на разборе (роль support)
+      parameters:
+        - {$ref: '#/components/parameters/AccountId'}
+        - {$ref: '#/components/parameters/Role'}
+        - {name: status, in: query, schema: {type: string, example: UNDER_REVIEW}}
+      responses:
+        '200': {description: OK}
+        '403': {$ref: '#/components/responses/Problem'}
+  /support/payments/{id}/resolve:
+    post:
+      summary: Разобрать платёж (R08, R30), решение пишется в журнал аудита
+      parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/AccountId'}, {$ref: '#/components/parameters/Role'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [decision, reason], properties: {decision: {type: string, enum: [issue_tickets, refund]}, reason: {type: string}}}}}
+      responses:
+        '200': {description: Платёж обновлён}
+        '409': {description: "Платёж не на разборе, либо мест уже нет"}
+  /support/refund-cases/{id}/decision:
+    post:
+      summary: Решение по возврату (R11, R30)
+      description: |
+        `approve` сразу закрывает доступ по билету; деньги возвращаются асинхронно (при недоступности провайдера
+        возврат ждёт и повторяется). Возврат использованного билета требует `allow_used: true`.
+      parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/AccountId'}, {$ref: '#/components/parameters/Role'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [decision, reason], properties: {decision: {type: string, enum: [approve, reject]}, reason: {type: string}, allow_used: {type: boolean}}}}}
+      responses:
+        '200': {description: Решение принято, content: {application/json: {schema: {$ref: '#/components/schemas/RefundCase'}}}}
+        '409': {description: "Возврат уже решён или билет использован (code=ticket_used)"}
+  /support/tickets/{id}/replace:
+    post:
+      summary: Ручная замена владельца, в том числе после использования (R10, R30)
+      parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/AccountId'}, {$ref: '#/components/parameters/Role'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [new_owner_account_id, reason], properties: {new_owner_account_id: {type: string}, reason: {type: string}}}}}
+      responses:
+        '200': {description: "Владелец заменён, в аудите автор, время, причина и прежнее значение"}
+  /support/tickets/{id}/history:
+    get:
+      summary: История билета
+      parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/AccountId'}, {$ref: '#/components/parameters/Role'}]
+      responses: {'200': {description: OK}}
+  /support/events:
+    get:
+      summary: Журнал событий outbox (для поддержки и отладки)
+      parameters:
+        - {$ref: '#/components/parameters/AccountId'}
+        - {$ref: '#/components/parameters/Role'}
+        - {name: limit, in: query, schema: {type: integer, default: 100, maximum: 500}}
+      responses: {'200': {description: OK}}
+  /internal/events:
+    post:
+      summary: Вход для событий соседних сервисов, Access присылает TicketUsed
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [event_id, type, payload]
+              properties:
+                event_id: {type: string}
+                type: {type: string, enum: [TicketUsed]}
+                payload: {type: object, required: [ticket_id], properties: {ticket_id: {type: string}}}
+      responses:
+        '202': {description: Принято}

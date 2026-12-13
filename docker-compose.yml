@@ -1,0 +1,28 @@
+services:
+  ticket-order:
+    build: .
+    ports: ["8000:8000"]
+    environment:
+      CATALOG_URL: http://mock-catalog:8101
+      PAYMENT_URL: http://mock-payment:8102
+      REFUND_BACKOFF_BASE_SECONDS: "2"
+      REFUND_BACKOFF_MAX_SECONDS: "10"
+      WORKER_INTERVAL_SECONDS: "0.5"
+      # RABBIT_URL: amqp://guest:guest@rabbitmq:5672/   # раскомментировать вместе с сервисом rabbitmq ниже
+    volumes: ["ticket-order-data:/data"]
+    depends_on: [mock-catalog, mock-payment]
+  mock-catalog:
+    build: .
+    command: python -m mocks.catalog
+    environment: {PORT: "8101", OFFLINE_LIMIT: "10"}
+    ports: ["8101:8101"]
+  mock-payment:
+    build: .
+    command: python -m mocks.payment_provider
+    environment: {PORT: "8102", SERVICE_WEBHOOK_URL: "http://ticket-order:8000/payments/webhook"}
+    ports: ["8102:8102"]
+  # rabbitmq:
+  #   image: rabbitmq:3-management
+  #   ports: ["5672:5672", "15672:15672"]
+volumes:
+  ticket-order-data:
