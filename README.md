@@ -28,7 +28,7 @@
 
 ```bash
 pip install -r requirements.txt
-python -m scripts.run_local        # сервис :8000, мок каталога :8101, мок провайдера :8102
+python -m scripts.run_local        # сервис :8090, мок каталога :8101, мок провайдера :8102
 python -m scripts.demo             # в другом терминале: сценарий демо с выводом шагов
 ```
 
@@ -52,9 +52,21 @@ curl -X POST localhost:8102/admin/availability -H 'Content-Type: application/jso
 Идентификация в демо заменена заголовками (заглушка Identity): `X-Account-Id` (обязателен), `X-Account-Email`, `X-Role: support` для поддержки, `X-Organization` (URL-кодировка).
 
 ```bash
-curl -X POST localhost:8000/orders -H 'X-Account-Id: buyer-1' -H 'Content-Type: application/json' \
+curl -X POST localhost:8090/orders -H 'X-Account-Id: buyer-1' -H 'Content-Type: application/json' \
      -d '{"edition_id":"conf-2026","tariff_id":"offline","quantity":2}'
 ```
+
+### Swagger UI
+
+```bash
+python -m scripts.swagger_ui      # http://localhost:8081
+```
+
+Страница Swagger UI подгружается с CDN, спецификация читается из `docs/openapi.yaml` при каждом открытии. Запросы «Try it out» идут через встроенный прокси `/api` на сервис (по умолчанию `http://localhost:8090`, меняется переменной `SERVICE_URL`). Перед запросами нажмите **Authorize** и задайте заголовки идентификации: `X-Account-Id`, `X-Account-Email`, `X-Organization` (URL-кодировка), при необходимости `X-Role: support`.
+
+### Postman-коллекция
+
+В `postman/` лежат коллекция и окружение *Ticket Order: local*. Импортируйте оба файла в Postman, выберите окружение и запустите Collection Runner. В окружении `baseUrl` указывает на сервис: `http://localhost:8090`.
 
 ## Документация интеграций
 
@@ -87,8 +99,9 @@ ticket_order/
   clients.py      клиенты Catalog и платёжного провайдера
   db.py           схема; таблицы orders_* и ticketing_* соответствуют схемам orders и ticketing
 mocks/            мок каталога и платёжного провайдера
-scripts/          run_local, demo, check_contracts
+scripts/          run_local, demo, swagger_ui, check_contracts
 tests/            проверки
+postman/          коллекция и окружение Postman
 docs/             openapi.yaml, asyncapi.yaml, ai/
 ```
 
@@ -99,6 +112,7 @@ docs/             openapi.yaml, asyncapi.yaml, ai/
 - **Стек.** Реализовано на Python и Flask с SQLite (режим WAL, `BEGIN IMMEDIATE`), а не FastAPI и PostgreSQL из C4: так проверялось без внешних зависимостей. Слой хранения изолирован в `db.py`; в PostgreSQL условные `UPDATE` остаются, а `BEGIN IMMEDIATE` заменяется на `SELECT ... FOR UPDATE`.
 - **Брокер.** Модули общаются через локальную шину внутри процесса. Класс `RabbitBus` публикует события во внешний брокер для Access, Notifications, Analytics при заданном `RABBIT_URL`; он **не проверялся** на живом RabbitMQ.
 - **Docker.** `Dockerfile` и `docker-compose.yml` написаны, но в среде разработки образы не собирались; проверен запуск `python -m scripts.run_local` и тесты.
+- **Порт сервиса.** По умолчанию локальный запуск использует `8090` (в `docker-compose.yml` остаётся `8000` — там внутренний порт свободен). Порт меняется переменной `PORT`.
 - Срок приглашения 7 дней и срок резерва 15 минут (`INVITATION_TTL_SECONDS`, `RESERVATION_TTL_SECONDS`): допущения для согласования.
 - Приглашения не резервируют место, их можно отправить больше, чем свободных мест; приём решает первый успевший.
 - Возврат использованного билета требует явного `allow_used: true` у поддержки; политика не согласована с преподавателем.
