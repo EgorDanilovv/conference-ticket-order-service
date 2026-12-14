@@ -1,27 +1,8 @@
-import threading
 import unittest
 
 from ticket_order import orders, ticketing, worker
 from ticket_order.errors import Conflict, Forbidden, Gone, NotFound
-from tests.helpers import BUYER, OUTSIDER, SUPPORT, employee, make_env, paid_order, webhook
-
-
-def run_parallel(fns):
-    results, lock = [], threading.Lock()
-    barrier = threading.Barrier(len(fns))
-
-    def go(fn):
-        barrier.wait()
-        try:
-            r = ("ok", fn())
-        except Exception as exc:
-            r = ("err", exc)
-        with lock:
-            results.append(r)
-    ts = [threading.Thread(target=go, args=(f,)) for f in fns]
-    [t.start() for t in ts]
-    [t.join() for t in ts]
-    return results
+from tests.helpers import BUYER, OUTSIDER, SUPPORT, employee, make_env, paid_order, run_parallel, webhook
 
 
 class TicketingTests(unittest.TestCase):

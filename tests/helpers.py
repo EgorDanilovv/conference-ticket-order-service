@@ -1,5 +1,6 @@
 import os
 import tempfile
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -91,3 +92,23 @@ def paid_order(ctx, quantity=2, tariff="offline", actor=BUYER, organization="О�
     orders.handle_webhook(ctx, webhook(pid, amount=o["total_minor"]))
     worker.run_until_idle(ctx)
     return orders.get_order(ctx, o["id"], actor)
+
+
+def run_parallel(fns):
+    """Запускает функции одновременно (барьер) и возвращает [("ok", результат) | ("err", исключение)]."""
+    results, lock = [], threading.Lock()
+    barrier = threading.Barrier(len(fns))
+
+    def go(fn):
+        barrier.wait()
+        try:
+            r = ("ok", fn())
+        except Exception as exc:
+            r = ("err", exc)
+        with lock:
+            results.append(r)
+
+    ts = [threading.Thread(target=go, args=(f,)) for f in fns]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    return results

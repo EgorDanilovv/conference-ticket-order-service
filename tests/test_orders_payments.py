@@ -1,8 +1,8 @@
 import unittest
 
 from ticket_order import orders, ticketing, worker
-from ticket_order.errors import Conflict, NotFound, ServiceUnavailable, Unprocessable
-from tests.helpers import BUYER, OUTSIDER, SUPPORT, make_env, paid_order, webhook
+from ticket_order.errors import Conflict, Forbidden, NotFound, ServiceUnavailable, Unprocessable
+from tests.helpers import BUYER, OUTSIDER, SUPPORT, make_env, paid_order, run_parallel, webhook
 
 
 class OrdersTests(unittest.TestCase):
@@ -28,6 +28,22 @@ class OrdersTests(unittest.TestCase):
         orders.place_order(self.ctx, BUYER, "conf", "offline", 1)  # последнее место ещё можно
         with self.assertRaises(Unprocessable):
             orders.place_order(self.ctx, BUYER, "conf", "offline", 1)
+
+    def test_concurrent_orders_never_exceed_quota(self):  # R07: атомарный резерв при гонке
+        res = run_parallel([lambda: orders.place_order(self.ctx, BUYER, "conf", "offline", 1) for _ in range(8)])
+        self.assertEqual(sum(1 for r in res if r[0] == "ok"), 5)  # лимит 5: ровно 5 успехов, не больше
+        for kind, exc in res:
+            if kind == "err":
+                self.assertIsInstance(exc, Unprocessable)
+                self.assertEqual(exc.extra["code"], "quota_exhausted")
+        self.assertEqual(len(orders.list_orders(self.ctx, BUYER)), 5)  # неудачные попытки заказов не оставили
+
+    def test_concurrent_orders_with_larger_quantity_never_exceed_quota(self):  # R07
+        res = run_parallel([lambda: orders.place_order(self.ctx, BUYER, "conf", "offline", 2) for _ in range(4)])
+        self.assertEqual(sum(1 for r in res if r[0] == "ok"), 2)  # 2 заказа по 2 места = 4 из 5, третий уже не влезает
+        reserved = sum(o["quantity"] for o in orders.list_orders(self.ctx, BUYER))
+        self.assertLessEqual(reserved, 5)
+        orders.place_order(self.ctx, BUYER, "conf", "offline", 1)  # оставшееся одно место по-прежнему доступно
 
     def test_online_tickets_have_no_quota(self):
         o = orders.place_order(self.ctx, BUYER, "conf", "online", 50)
@@ -93,6 +109,48 @@ class OrdersTests(unittest.TestCase):
         self.assertEqual(self.tickets(o["id"]), [])
         self.assertEqual(orders.get_order(self.ctx, o["id"], BUYER)["payment"]["status"], "UNDER_REVIEW")
 
+    def test_currency_mismatch_goes_to_review_without_tickets(self):  # R08
+        o = orders.place_order(self.ctx, BUYER, "conf", "offline", 2)
+        r = orders.handle_webhook(self.ctx, webhook(o["payment"]["provider_payment_id"], amount=o["total_minor"], currency="USD"))
+        self.assertEqual(r["result"], "under_review")
+        worker.run_until_idle(self.ctx)
+        self.assertEqual(self.tickets(o["id"]), [])
+        self.assertEqual(orders.get_order(self.ctx, o["id"], BUYER)["payment"]["status"], "UNDER_REVIEW")
+
+    def test_succeeded_webhook_without_amount_goes_to_review(self):  # R08: сумма не подтверждена
+        o = orders.place_order(self.ctx, BUYER, "conf", "offline", 1)
+        r = orders.handle_webhook(self.ctx, webhook(o["payment"]["provider_payment_id"], amount=None))
+        self.assertEqual(r["result"], "under_review")
+        self.assertEqual(self.tickets(o["id"]), [])
+
+    def test_webhook_for_unknown_payment_is_recorded_and_ignored(self):
+        r = orders.handle_webhook(self.ctx, webhook("pay_does_not_exist", amount=1))
+        self.assertEqual(r["result"], "unknown_payment")
+        worker.run_until_idle(self.ctx)
+        self.assertEqual(orders.list_payments(self.ctx, SUPPORT), [])
+
+    def test_malformed_webhook_is_rejected(self):
+        o = orders.place_order(self.ctx, BUYER, "conf", "offline", 1)
+        pid = o["payment"]["provider_payment_id"]
+        for bad in ({}, {"event_id": "e1", "status": "succeeded"},  # нет provider_payment_id
+                    {"provider_payment_id": pid, "status": "succeeded"},  # нет event_id
+                    {"event_id": "e2", "provider_payment_id": pid},  # нет статуса
+                    webhook(pid, status="refunded", amount=o["total_minor"])):  # неизвестный статус
+            with self.assertRaises(Unprocessable):
+                orders.handle_webhook(self.ctx, bad)
+        self.assertEqual(orders.get_order(self.ctx, o["id"], BUYER)["payment"]["status"], "PENDING")  # платёж не тронут
+
+    def test_payment_for_cancelled_order_goes_to_review_without_tickets(self):  # R08
+        o = orders.place_order(self.ctx, BUYER, "conf", "offline", 2)
+        orders.cancel_order(self.ctx, o["id"], BUYER)
+        r = orders.handle_webhook(self.ctx, webhook(o["payment"]["provider_payment_id"], amount=o["total_minor"]))
+        self.assertEqual(r["result"], "under_review")
+        worker.run_until_idle(self.ctx)
+        self.assertEqual(self.tickets(o["id"]), [])
+        self.assertEqual(orders.get_order(self.ctx, o["id"], BUYER)["status"], "CANCELLED")  # заказ не «воскрес»
+        pay = orders.list_payments(self.ctx, SUPPORT, "UNDER_REVIEW")[0]
+        self.assertTrue(pay["review_reason"].startswith("order_"))
+
     def test_payment_after_reservation_released_goes_to_review_and_support_resolves(self):  # R08, R30
         o = orders.place_order(self.ctx, BUYER, "conf", "offline", 2)
         pid = o["payment"]["provider_payment_id"]
@@ -118,9 +176,41 @@ class OrdersTests(unittest.TestCase):
         self.assertEqual(len(self.provider.refunds), 1)
         self.assertEqual(orders.get_order(self.ctx, o["id"], BUYER)["payment"]["status"], "REFUNDED")
 
-    def test_only_support_can_resolve(self):
-        with self.assertRaises(Exception):
-            orders.resolve_payment(self.ctx, "x", BUYER, "refund", "r")
+    def under_review_payment(self):
+        o = orders.place_order(self.ctx, BUYER, "conf", "offline", 2)
+        orders.handle_webhook(self.ctx, webhook(o["payment"]["provider_payment_id"], amount=1))  # сумма не совпала
+        return o, orders.list_payments(self.ctx, SUPPORT, "UNDER_REVIEW")[0]
+
+    def test_only_support_can_resolve(self):  # R30
+        o, pay = self.under_review_payment()  # настоящий платёж на разборе, а не несуществующий id
+        for actor in (BUYER, OUTSIDER):
+            with self.assertRaises(Forbidden):
+                orders.resolve_payment(self.ctx, pay["id"], actor, "refund", "хочу вернуть")
+            with self.assertRaises(Forbidden):
+                orders.list_payments(self.ctx, actor)
+        self.assertEqual(orders.get_order(self.ctx, o["id"], BUYER)["payment"]["status"], "UNDER_REVIEW")  # ничего не изменилось
+        worker.run_until_idle(self.ctx)
+        self.assertEqual(len(self.provider.refunds), 0)  # деньги не возвращались
+        with self.ctx.db.read() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM audit_log WHERE action LIKE 'resolve_payment%'").fetchone()[0], 0)
+
+    def test_payment_cannot_be_resolved_twice(self):  # R30
+        o, pay = self.under_review_payment()
+        orders.resolve_payment(self.ctx, pay["id"], SUPPORT, "refund", "сумма не совпала")
+        with self.assertRaises(Conflict):
+            orders.resolve_payment(self.ctx, pay["id"], SUPPORT, "refund", "ещё раз")
+        with self.assertRaises(Conflict):
+            orders.resolve_payment(self.ctx, pay["id"], SUPPORT, "issue_tickets", "передумали")
+        worker.run_until_idle(self.ctx)
+        self.assertEqual(len(self.provider.refunds), 1)  # возврат один
+        self.assertEqual(self.tickets(o["id"]), [])
+
+    def test_resolve_requires_valid_decision_and_unknown_payment(self):
+        _, pay = self.under_review_payment()
+        with self.assertRaises(Unprocessable):
+            orders.resolve_payment(self.ctx, pay["id"], SUPPORT, "keep_money", "r")
+        with self.assertRaises(NotFound):
+            orders.resolve_payment(self.ctx, "no-such-payment", SUPPORT, "refund", "r")
 
     def test_provider_down_keeps_order_and_payment_can_be_retried(self):  # качество: сбой провайдера
         self.provider.available = False
