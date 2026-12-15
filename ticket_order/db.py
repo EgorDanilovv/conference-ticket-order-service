@@ -2,6 +2,7 @@
 соответствуют схемам orders и ticketing из C4 Level 2; в PostgreSQL это отдельные схемы."""
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 
 SCHEMA = """
@@ -58,6 +59,10 @@ CREATE TABLE IF NOT EXISTS ticketing_refund_cases(
   id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, order_id TEXT NOT NULL, requested_by TEXT NOT NULL,
   reason TEXT, status TEXT NOT NULL, amount_minor INTEGER NOT NULL, currency TEXT NOT NULL,
   decided_by TEXT, decision_reason TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS orders_reservations(
+  order_id TEXT PRIMARY KEY, quota_key TEXT, quantity INTEGER NOT NULL, status TEXT NOT NULL,
+  expires_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS ix_outbox_pending ON outbox(id) WHERE published_at IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS ux_refund_active ON ticketing_refund_cases(ticket_id)
   WHERE status IN ('REQUESTED','APPROVED','EXECUTED');
 """
@@ -66,6 +71,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_refund_active ON ticketing_refund_cases(tic
 class Database:
     def __init__(self, path):
         self.path = path
+        self._wlock = threading.Lock()  # писатели внутри процесса идут по очереди, без опроса блокировки SQLite
         if path != ":memory:":
             d = os.path.dirname(os.path.abspath(path))
             os.makedirs(d, exist_ok=True)
@@ -83,17 +89,18 @@ class Database:
     @contextmanager
     def tx(self):
         """Транзакция записи. BEGIN IMMEDIATE сериализует писателей (в PostgreSQL: SELECT ... FOR UPDATE)."""
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._wlock:
+            conn = self._connect()
             try:
-                yield conn
-                conn.execute("COMMIT")
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
-        finally:
-            conn.close()
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    yield conn
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.close()
 
     @contextmanager
     def read(self):

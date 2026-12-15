@@ -3,23 +3,31 @@
 Сценарии webhook (POST /admin/payments/<id>/webhook {"scenario": ...}):
   success, duplicate, stale_pending, pending, failed, wrong_amount
 Недоступность провайдера: POST /admin/availability {"available": false}."""
+import json
 import os
 import uuid
 
 import requests
 from flask import Flask, jsonify, request
 
+from ticket_order.security import sign_webhook
 
-def create_app(webhook_url=None, sender=None):
+
+def create_app(webhook_url=None, sender=None, webhook_secret=None):
     app = Flask(__name__)
     url = webhook_url or os.environ.get("SERVICE_WEBHOOK_URL", "http://localhost:8000/payments/webhook")
+    secret = webhook_secret if webhook_secret is not None else os.environ.get("WEBHOOK_SECRET", "")
     st = {"available": True, "payments": {}, "by_key": {}, "refunds": {}}
 
     def send(payload):
         if sender:
             return sender(payload)
+        raw = json.dumps(payload).encode()
+        headers = {"Content-Type": "application/json"}
+        if secret:
+            headers["X-Signature"] = sign_webhook(secret, raw)  # подлинность сообщения провайдера
         try:
-            r = requests.post(url, json=payload, timeout=5)
+            r = requests.post(url, data=raw, headers=headers, timeout=5)
             return {"status": r.status_code, "body": r.json()}
         except requests.RequestException as exc:
             return {"status": None, "error": str(exc)}

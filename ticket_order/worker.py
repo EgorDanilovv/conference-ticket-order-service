@@ -2,7 +2,7 @@ import logging
 import threading
 
 from . import orders, ticketing
-from .outbox import dispatch_outbox
+from .outbox import drain_outbox
 
 log = logging.getLogger("ticket_order.worker")
 
@@ -10,9 +10,9 @@ log = logging.getLogger("ticket_order.worker")
 def run_once(ctx):
     """Один проход воркера: сроки, публикация событий, возвраты денег."""
     stats = {"expired_orders": orders.expire_reservations(ctx), "expired_invitations": ticketing.expire_invitations(ctx)}
-    stats["events"] = dispatch_outbox(ctx)
+    stats["events"] = drain_outbox(ctx)
     stats["refunds"] = orders.process_refunds(ctx)
-    stats["events"] += dispatch_outbox(ctx)
+    stats["events"] += drain_outbox(ctx)
     return stats
 
 

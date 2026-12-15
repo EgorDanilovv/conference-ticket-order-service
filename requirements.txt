@@ -1,5 +1,6 @@
 flask>=3.0
 requests>=2.31
-gunicorn>=22.0
-pika>=1.3        # нужен только если задан RABBIT_URL
-pyyaml>=6.0      # только для проверки контрактов (scripts/check_contracts.py)
+pyyaml>=6.0      # отдаёт /openapi.json для Swagger UI и проверяет контракты
+gunicorn>=22.0   # запуск в Docker
+pika>=1.3        # только если задан RABBIT_URL
+# confluent-kafka>=2.3   # только если задан KAFKA_BOOTSTRAP

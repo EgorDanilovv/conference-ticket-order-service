@@ -1,6 +1,5 @@
 import os
 import tempfile
-import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -65,6 +64,9 @@ class FakeProvider:
 def make_env(offline_limit=5, **settings):
     path = os.path.join(tempfile.mkdtemp(), "t.db")
     clock, catalog, provider = FakeClock(), FakeCatalog(offline_limit), FakeProvider()
+    settings.setdefault("auth_mode", "headers")
+    settings.setdefault("webhook_verify", False)
+    settings.setdefault("internal_token", "internal-test-token")
     s = Settings(db_path=path, worker_embedded=False, **settings)
     ctx = build_context(s, catalog=catalog, provider=provider, clock=clock)
     return ctx, clock, catalog, provider
@@ -92,23 +94,3 @@ def paid_order(ctx, quantity=2, tariff="offline", actor=BUYER, organization="О�
     orders.handle_webhook(ctx, webhook(pid, amount=o["total_minor"]))
     worker.run_until_idle(ctx)
     return orders.get_order(ctx, o["id"], actor)
-
-
-def run_parallel(fns):
-    """Запускает функции одновременно (барьер) и возвращает [("ok", результат) | ("err", исключение)]."""
-    results, lock = [], threading.Lock()
-    barrier = threading.Barrier(len(fns))
-
-    def go(fn):
-        barrier.wait()
-        try:
-            r = ("ok", fn())
-        except Exception as exc:
-            r = ("err", exc)
-        with lock:
-            results.append(r)
-
-    ts = [threading.Thread(target=go, args=(f,)) for f in fns]
-    [t.start() for t in ts]
-    [t.join() for t in ts]
-    return results

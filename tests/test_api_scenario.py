@@ -114,7 +114,8 @@ class ApiScenarioTests(unittest.TestCase):
         inv = self.post(f"/orders/{order['id']}/invitations", BUYER, {"invitee_contact": "emp1@corp.test"}).json
         tid = self.post(f"/invitations/{inv['id']}/accept", emp).json["id"]
         ev = {"event_id": "acc-1", "type": "TicketUsed", "payload": {"ticket_id": tid}}
-        self.assertEqual(self.post("/internal/events", H("access", role="support"), ev).status_code, 202)
+        self.assertEqual(self.post("/internal/events", {"X-Service-Token": "internal-test-token"}, ev).status_code, 202)
+        self.assertEqual(self.post("/internal/events", {"X-Service-Token": "wrong"}, ev).status_code, 403)
         self.assertEqual(self.client.get(f"/tickets/{tid}", headers=emp).json["status"], "USED")
         r = self.post(f"/tickets/{tid}/replace", BUYER, {"invitee_contact": "new@corp.test"})
         self.assertEqual((r.status_code, r.json["code"]), (409, "ticket_used"))

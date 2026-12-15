@@ -1,973 +1,1217 @@
 openapi: 3.0.3
 info:
   title: Ticket & Order Service API
-  version: 1.1.0
-  description: |
-    Сервис платформы ИТ-конференций: **заказы и оплата** и **билеты и места** (R05–R11, R30).
+  version: 1.0.0
+  description: 'Заказы, оплата, билеты и места платформы конференций (R05-R11).
 
-    ## Как устроен сценарий
-    1. Покупатель оформляет заказ (`POST /orders`): цена фиксируется, места резервируются на 15 минут, у провайдера создаётся платёж.
-    2. Провайдер присылает результат оплаты на `POST /payments/webhook`. Повтор, запоздавшее «ожидание» и неудача после успеха не меняют итог.
-       Несовпадение суммы или валюты, оплата после освобождения резерва уходят на ручной разбор (`UNDER_REVIEW`).
-    3. После подтверждения оплаты **асинхронно** (воркером, обычно за 1–2 секунды) выпускается ровно N билетов (`ISSUED`).
-       Пока воркер не отработал, `GET /orders/{id}/tickets` вернёт пустой список.
-    4. Покупатель приглашает сотрудников, приглашённый принимает приглашение и получает личный билет (`ASSIGNED`).
-       Приглашение место не резервирует: место достаётся первому, кто принял.
-    5. До использования билета участника можно заменить; после использования (`USED`) замена и возврат идут только через поддержку.
-    6. Возврат по одному билету: запрос покупателя → решение поддержки. Доступ по билету закрывается сразу, деньги возвращаются асинхронно.
 
-    ## Идентификация (заглушка Identity)
-    В демо аккаунт передаётся заголовками (в реальной системе здесь был бы JWT):
+    **Как пробовать в Swagger.** 1) `POST /auth/register` (демо-Identity) и `POST /auth/login`, скопируйте `access_token`.
 
-    | Заголовок | Назначение |
-    | --- | --- |
-    | `X-Account-Id` | обязателен, иначе `401` |
-    | `X-Account-Email` | e-mail аккаунта; по нему принимаются приглашения |
-    | `X-Role` | `participant` (по умолчанию) или `support`; другое значение — `401` |
-    | `X-Organization` | название организации **в URL-кодировке** (HTTP-заголовки передают только ASCII) |
+    2) Кнопка **Authorize** вверху, вставьте токен (слово Bearer писать не нужно). Роль поддержки: `support@demo.test` / `Support-demo-2026!`.
 
-    В Swagger UI кнопка **Authorize** задаёт эти заголовки один раз для всех запросов.
+    3) Оформите заказ (`POST /orders`), затем `POST /demo/simulate-payment`, чтобы провайдер прислал подписанный webhook.
 
-    ## Ошибки
-    Все ошибки приходят как `application/problem+json` (поля `type`, `title`, `status`, `detail`, иногда `code`).
-    Чужие заказы, билеты, приглашения и возвраты отвечают `404`, а не `403`: существование объекта не раскрывается.
-    `403` бывает только у ролевых операций поддержки и при принятии приглашения не тем аккаунтом.
+    Postman: Import -> `docs/postman_collection.json` или сам файл `/openapi.yaml`.
 
-    | Код | Когда |
-    | --- | --- |
-    | 401 | нет `X-Account-Id` или неизвестная роль |
-    | 403 | нужна роль `support`; приглашение отправлено на другой контакт |
-    | 404 | объект не найден или чужой; неизвестный маршрут |
-    | 409 | конфликт состояния; машинные коды `no_free_seat`, `ticket_used` |
-    | 410 | срок приглашения истёк |
-    | 422 | неверные данные; машинный код `quota_exhausted` |
-    | 503 | недоступен каталог или платёжный провайдер |
-  contact:
-    name: Команда Ticket & Order
+
+    Аутентификация: JWT (HS256) из Identity; роль и организация берутся из подписанного токена.
+
+    Ошибки: `application/problem+json`. Чужие заказы, билеты и приглашения отвечают `404`.
+
+    Перегрузка: `503` с заголовком `Retry-After`; лимит запросов на аккаунт: `429`.'
 servers:
-  - url: http://localhost:8000
-    description: Локальный запуск (python -m scripts.run_local или docker compose up)
-tags:
-  - name: Служебное
-  - name: Заказы и оплата
-    description: Оформление, резерв, оплата, счёт, отмена
-  - name: Платёжный провайдер
-    description: Входящие вебхуки провайдера
-  - name: Билеты и приглашения
-    description: Выпущенные билеты, приглашения, замена участника
-  - name: Возвраты
-    description: Возврат по отдельному билету
-  - name: Поддержка
-    description: Операции с ролью support, пишутся в журнал аудита (R30)
-  - name: События
-    description: Вход событий от соседних сервисов
-security:
-  - AccountId: []
-    AccountEmail: []
-    Organization: []
+- url: /
 components:
-  securitySchemes:
-    AccountId:
-      type: apiKey
-      in: header
-      name: X-Account-Id
-      description: Идентификатор аккаунта (обязателен).
-    AccountEmail:
-      type: apiKey
-      in: header
-      name: X-Account-Email
-      description: E-mail аккаунта. Нужен, чтобы принимать приглашения и видеть их.
-    Organization:
-      type: apiKey
-      in: header
-      name: X-Organization
-      description: "Название организации в URL-кодировке, например `%D0%9E%D0%9E%D0%9E%20%D0%A0%D0%BE%D0%BC%D0%B0%D1%88%D0%BA%D0%B0` для «ООО Ромашка»."
-    Role:
-      type: apiKey
-      in: header
-      name: X-Role
-      description: "`support` для операций поддержки; без заголовка роль `participant`."
   parameters:
-    IdPath:
-      name: id
-      in: path
-      required: true
-      schema: {type: string, format: uuid}
-      description: Идентификатор объекта (UUID)
     IdempotencyKey:
       name: Idempotency-Key
       in: header
-      required: false
-      schema: {type: string, example: order-2026-0001}
-      description: |
-        Ключ идемпотентности оформления заказа (на один аккаунт). Повтор с тем же телом возвращает прежний ответ
-        с заголовком `Idempotent-Replay: true`; тот же ключ с другим телом — `422`; запрос ещё выполняется — `409`.
-  headers:
-    IdempotentReplay:
-      description: "`true`, если ответ повторён по `Idempotency-Key`"
-      schema: {type: string, enum: ['true']}
+      schema:
+        type: string
+      description: Повтор с тем же ключом возвращает прежний ответ
+    Id:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
   responses:
-    Unauthorized:
-      description: Нет `X-Account-Id` или неизвестная роль
+    Problem:
+      description: Ошибка
       content:
         application/problem+json:
-          schema: {$ref: '#/components/schemas/Problem'}
-          example: {type: about:blank, title: Unauthorized, status: 401, detail: X-Account-Id header is required}
-    Forbidden:
-      description: Нужна роль support либо приглашение отправлено на другой контакт
-      content:
-        application/problem+json:
-          schema: {$ref: '#/components/schemas/Problem'}
-          example: {type: about:blank, title: Forbidden, status: 403, detail: support role is required}
-    NotFound:
-      description: Объект не найден или принадлежит другому аккаунту
-      content:
-        application/problem+json:
-          schema: {$ref: '#/components/schemas/Problem'}
-          example: {type: about:blank, title: Not found, status: 404, detail: order not found}
-    Conflict:
-      description: Операция невозможна в текущем состоянии
-      content:
-        application/problem+json:
-          schema: {$ref: '#/components/schemas/Problem'}
-          example: {type: about:blank, title: Conflict, status: 409, detail: "order is PAID, only unpaid orders can be cancelled"}
-    Gone:
-      description: Срок приглашения истёк
-      content:
-        application/problem+json:
-          schema: {$ref: '#/components/schemas/Problem'}
-          example: {type: about:blank, title: Gone, status: 410, detail: invitation has expired}
-    Unprocessable:
-      description: Неверные данные запроса
-      content:
-        application/problem+json:
-          schema: {$ref: '#/components/schemas/Problem'}
-          example: {type: about:blank, title: Unprocessable request, status: 422, detail: "quantity must be an integer from 1 to 100"}
-    Unavailable:
-      description: Недоступна внешняя зависимость (каталог или платёжный провайдер); заказ и резерв при этом сохраняются
-      content:
-        application/problem+json:
-          schema: {$ref: '#/components/schemas/Problem'}
-          example: {type: about:blank, title: Dependency unavailable, status: 503, detail: "payment provider is unavailable: down"}
+          schema:
+            $ref: '#/components/schemas/Problem'
   schemas:
     Problem:
       type: object
-      required: [title, status]
+      required:
+      - title
+      - status
       properties:
-        type: {type: string, example: about:blank}
-        title: {type: string}
-        status: {type: integer}
-        detail: {type: string}
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
         code:
           type: string
-          enum: [quota_exhausted, no_free_seat, ticket_used]
-          description: |
-            Машинный код причины:
-            `quota_exhausted` — офлайн-места закончились; `no_free_seat` — в заказе нет свободного места;
-            `ticket_used` — билет уже использован, нужно решение поддержки.
-    # ---------- заказы ----------
-    PlaceOrderRequest:
+          description: 'Машинный код: quota_exhausted, no_free_seat, ticket_used'
+        field:
+          type: string
+          description: Поле, не прошедшее проверку (для 422)
+    PlaceOrder:
       type: object
-      required: [edition_id, tariff_id, quantity]
+      required:
+      - edition_id
+      - tariff_id
+      - quantity
       properties:
-        edition_id: {type: string, example: conf-2026, description: Выпуск конференции}
-        tariff_id: {type: string, example: online, description: "Тариф: `online` или `offline` (в моке каталога)"}
-        quantity: {type: integer, minimum: 1, maximum: 100, example: 2, description: Число мест}
-        organization: {type: string, nullable: true, example: ООО Ромашка, description: Название организации. Нужно для счёта и общего доступа коллег к заказу}
+        edition_id:
+          type: string
+          example: conf-2026
+        tariff_id:
+          type: string
+          example: offline
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 100
+        organization:
+          type: string
+          nullable: true
+          description: Название организации
+          нужно для счёта: null
     PaymentSummary:
       type: object
-      nullable: true
       properties:
-        id: {type: string, format: uuid}
+        id:
+          type: string
         status:
           type: string
-          enum: [NEW, PENDING, CONFIRMED, UNDER_REVIEW, FAILED, REFUND_PENDING, REFUNDED]
-          description: |
-            `NEW` — платёж ещё не создан у провайдера (он был недоступен); `PENDING` — ждём оплату;
-            `CONFIRMED` — оплачено; `UNDER_REVIEW` — на ручном разборе; `FAILED` — неудачная попытка;
-            `REFUND_PENDING` / `REFUNDED` — возврат всей суммы платежа.
-        provider_payment_id: {type: string, nullable: true, example: pay_3f2a9c1b7d4e}
-        pay_url: {type: string, nullable: true, example: 'https://pay.example.test/pay_3f2a9c1b7d4e'}
+          enum:
+          - NEW
+          - PENDING
+          - CONFIRMED
+          - UNDER_REVIEW
+          - FAILED
+          - REFUND_PENDING
+          - REFUNDED
+        provider_payment_id:
+          type: string
+          nullable: true
+        pay_url:
+          type: string
+          nullable: true
         review_reason:
           type: string
           nullable: true
-          description: Причина разбора. `amount_mismatch`, `reservation_released`, `duplicate_payment`, `order_changed` или `order_<статус заказа>`
-          example: amount_mismatch
     Order:
       type: object
       properties:
-        id: {type: string, format: uuid}
-        buyer_account_id: {type: string, example: buyer-1}
-        organization: {type: string, nullable: true, example: ООО Ромашка}
-        edition_id: {type: string, example: conf-2026}
-        tariff_id: {type: string, example: online}
-        kind: {type: string, enum: [online, offline]}
-        quantity: {type: integer, example: 2}
-        unit_price_minor: {type: integer, example: 300000, description: "Цена места на момент оформления, в копейках. Дальнейшие изменения тарифа заказ не меняют"}
-        total_minor: {type: integer, example: 600000}
-        currency: {type: string, example: RUB}
+        id:
+          type: string
         status:
           type: string
-          enum: [AWAITING_PAYMENT, PAID, EXPIRED, CANCELLED]
-          description: "`EXPIRED` ставится воркером, когда истёк срок `pay_before` без оплаты"
-        invoice_number: {type: string, nullable: true, example: INV-3F2A9C1B}
-        pay_before: {type: string, format: date-time, description: Срок оплаты и резерва мест}
-        created_at: {type: string, format: date-time}
-        updated_at: {type: string, format: date-time}
-        payment: {$ref: '#/components/schemas/PaymentSummary'}
-    Invoice:
-      type: object
-      properties:
-        number: {type: string, example: INV-3F2A9C1B}
-        organization: {type: string, example: ООО Ромашка}
-        order_id: {type: string, format: uuid}
-        items:
-          type: array
-          items:
-            type: object
-            properties:
-              tariff_id: {type: string}
-              quantity: {type: integer}
-              unit_price_minor: {type: integer}
-        total_minor: {type: integer, example: 600000}
-        currency: {type: string, example: RUB}
-        pay_before: {type: string, format: date-time}
-    # ---------- вебхук ----------
-    WebhookRequest:
-      type: object
-      required: [event_id, provider_payment_id, status]
-      properties:
-        event_id: {type: string, example: evt-0001, description: Ключ идемпотентности сообщения. Повтор с тем же `event_id` возвращает `duplicate`}
-        provider_payment_id: {type: string, example: pay_3f2a9c1b7d4e}
-        status: {type: string, enum: [pending, succeeded, failed]}
-        amount_minor: {type: integer, example: 600000, description: "Для `succeeded` обязателен: без суммы платёж уходит на разбор"}
-        currency: {type: string, example: RUB, description: "Если не передана, считается валютой заказа"}
-    WebhookResult:
-      type: object
-      properties:
-        result:
+          enum:
+          - AWAITING_PAYMENT
+          - PAID
+          - EXPIRED
+          - CANCELLED
+        edition_id:
           type: string
-          enum: [confirmed, duplicate, ignored, pending_noted, failed_recorded, under_review, unknown_payment]
-          description: |
-            `confirmed` — оплата принята, будут выпущены билеты; `duplicate` — такой `event_id` уже обработан;
-            `ignored` — платёж уже в финальном статусе, запоздавшее сообщение ничего не меняет;
-            `pending_noted` — «ожидание» учтено; `failed_recorded` — неудача записана, можно начать новую попытку оплаты;
-            `under_review` — сумма/валюта не совпали либо заказ уже не ожидает оплаты, платёж передан на разбор;
-            `unknown_payment` — провайдерского платежа с таким id нет.
-    Payment:
-      type: object
-      description: Платёж в представлении поддержки
-      properties:
-        id: {type: string, format: uuid}
-        order_id: {type: string, format: uuid}
-        provider_payment_id: {type: string, nullable: true}
-        amount_minor: {type: integer}
-        currency: {type: string}
-        status: {$ref: '#/components/schemas/PaymentSummary/properties/status'}
-        review_reason: {type: string, nullable: true}
-        pay_url: {type: string, nullable: true}
-        created_at: {type: string, format: date-time}
-        updated_at: {type: string, format: date-time}
-    ResolvePaymentRequest:
-      type: object
-      required: [decision, reason]
-      properties:
-        decision:
+        tariff_id:
           type: string
-          enum: [issue_tickets, refund]
-          description: "`issue_tickets` — подтвердить оплату и выпустить билеты (если места ещё есть); `refund` — вернуть деньги"
-        reason: {type: string, example: места ещё свободны, description: "Причина, пишется в журнал аудита"}
-    # ---------- билеты и приглашения ----------
+        kind:
+          type: string
+          enum:
+          - online
+          - offline
+        quantity:
+          type: integer
+        unit_price_minor:
+          type: integer
+          description: Цена за место на момент оформления
+          в копейках: null
+        total_minor:
+          type: integer
+        currency:
+          type: string
+        organization:
+          type: string
+          nullable: true
+        invoice_number:
+          type: string
+          nullable: true
+        pay_before:
+          type: string
+          format: date-time
+          description: Срок оплаты и резерва
+        payment:
+          $ref: '#/components/schemas/PaymentSummary'
+        reservation:
+          type: object
+          nullable: true
+          description: Бронь мест на время оплаты
+          properties:
+            status:
+              type: string
+              enum:
+              - ACTIVE
+              - CONVERTED
+              - RELEASED
+            quantity:
+              type: integer
+            expires_at:
+              type: string
+              format: date-time
+    Webhook:
+      type: object
+      required:
+      - event_id
+      - provider_payment_id
+      - status
+      properties:
+        event_id:
+          type: string
+          description: Ключ идемпотентности сообщения
+        provider_payment_id:
+          type: string
+        status:
+          type: string
+          enum:
+          - pending
+          - succeeded
+          - failed
+        amount_minor:
+          type: integer
+        currency:
+          type: string
     Ticket:
       type: object
       properties:
-        id: {type: string, format: uuid}
-        order_id: {type: string, format: uuid}
-        edition_id: {type: string}
-        tariff_id: {type: string}
-        kind: {type: string, enum: [online, offline]}
+        id:
+          type: string
+        order_id:
+          type: string
         status:
           type: string
-          enum: [ISSUED, ASSIGNED, USED, REFUNDED]
-          description: "`ISSUED` — свободное место в заказе; `ASSIGNED` — закреплён за участником; `USED` — использован (событие от Access); `REFUNDED` — возвращён, доступ закрыт"
-        owner_account_id: {type: string, nullable: true, example: emp-1}
-        buyer_account_id: {type: string, example: buyer-1}
-        price_minor: {type: integer, example: 300000}
-        currency: {type: string, example: RUB}
-        used_at: {type: string, format: date-time, nullable: true}
-        version: {type: integer, example: 2, description: Растёт при каждом изменении билета}
-    OrderTickets:
-      type: object
-      properties:
-        order_id: {type: string, format: uuid}
-        free_seats: {type: integer, description: Число билетов в статусе ISSUED}
-        tickets:
-          type: array
-          items: {$ref: '#/components/schemas/Ticket'}
-    InviteRequest:
-      type: object
-      required: [invitee_contact]
-      properties:
-        invitee_contact: {type: string, example: emp1@corp.test, description: "E-mail приглашённого; приводится к нижнему регистру. Принять сможет только аккаунт с таким `X-Account-Email`"}
+          enum:
+          - ISSUED
+          - ASSIGNED
+          - USED
+          - REFUNDED
+        owner_account_id:
+          type: string
+          nullable: true
+        buyer_account_id:
+          type: string
+        kind:
+          type: string
+        price_minor:
+          type: integer
+        currency:
+          type: string
+        used_at:
+          type: string
+          nullable: true
+        version:
+          type: integer
     Invitation:
       type: object
       properties:
-        id: {type: string, format: uuid}
-        order_id: {type: string, format: uuid}
-        ticket_id: {type: string, format: uuid, nullable: true, description: Заполнено для приглашения под конкретное место (замена участника) и после принятия}
-        invitee_contact: {type: string, example: emp1@corp.test}
-        status: {type: string, enum: [SENT, ACCEPTED, REVOKED, EXPIRED]}
-        expires_at: {type: string, format: date-time, description: Срок действия приглашения (7 дней)}
-        accepted_by: {type: string, nullable: true, example: emp-1}
-    TicketHistoryEntry:
-      type: object
-      properties:
-        id: {type: integer}
-        ticket_id: {type: string, format: uuid}
-        action: {type: string, example: assigned, description: "`issued`, `assigned`, `assignment_revoked`, `used`, `refunded`, `support_replace`"}
-        actor: {type: string, nullable: true}
-        reason: {type: string, nullable: true}
-        old_value: {type: string, nullable: true}
-        new_value: {type: string, nullable: true}
-        at: {type: string, format: date-time}
-    SupportReplaceRequest:
-      type: object
-      required: [new_owner_account_id, reason]
-      properties:
-        new_owner_account_id: {type: string, example: emp-9}
-        reason: {type: string, example: сотрудник заболел}
-    # ---------- возвраты ----------
-    RefundRequest:
-      type: object
-      properties:
-        reason: {type: string, example: сотрудник уволился}
+        id:
+          type: string
+        order_id:
+          type: string
+        ticket_id:
+          type: string
+          nullable: true
+          description: Заполнено для приглашения под конкретное место (замена)
+        invitee_contact:
+          type: string
+        status:
+          type: string
+          enum:
+          - SENT
+          - ACCEPTED
+          - REVOKED
+          - EXPIRED
+        expires_at:
+          type: string
+          format: date-time
     RefundCase:
       type: object
       properties:
-        id: {type: string, format: uuid}
-        ticket_id: {type: string, format: uuid}
-        order_id: {type: string, format: uuid}
+        id:
+          type: string
+        ticket_id:
+          type: string
+        order_id:
+          type: string
         status:
           type: string
-          enum: [REQUESTED, APPROVED, EXECUTED, REJECTED]
-          description: "`APPROVED` — доступ по билету закрыт, деньги ещё возвращаются; `EXECUTED` — деньги возвращены; `REJECTED` — отказано, билет остаётся у владельца"
-        amount_minor: {type: integer, description: Сумма одного билета}
-        currency: {type: string}
-        reason: {type: string, nullable: true}
-        decision_reason: {type: string, nullable: true}
-    RefundDecisionRequest:
-      type: object
-      required: [decision, reason]
-      properties:
-        decision: {type: string, enum: [approve, reject]}
-        reason: {type: string, example: ок}
-        allow_used:
-          type: boolean
-          default: false
-          description: Явное решение о возврате уже использованного билета (иначе `409`, `code=ticket_used`)
-    # ---------- события ----------
-    TicketUsedEvent:
-      type: object
-      required: [event_id, type, payload]
-      properties:
-        event_id: {type: string, example: acc-0001, description: Повтор с тем же `event_id` ничего не меняет}
-        type: {type: string, enum: [TicketUsed]}
-        payload:
-          type: object
-          required: [ticket_id]
-          properties:
-            ticket_id: {type: string, format: uuid}
-    EventAccepted:
-      type: object
-      properties:
-        result: {type: string, enum: [accepted]}
-    OutboxEvent:
-      type: object
-      properties:
-        event_id: {type: string}
-        type: {type: string, example: PaymentConfirmed}
-        schema_version: {type: integer, example: 1}
-        occurred_at: {type: string, format: date-time}
-        payload: {type: object, additionalProperties: true}
-        published: {type: boolean, description: Доставлено ли событие подписчикам}
-        attempts: {type: integer}
+          enum:
+          - REQUESTED
+          - APPROVED
+          - EXECUTED
+          - REJECTED
+          description: 'APPROVED: доступ закрыт, деньги ещё возвращаются'
+        amount_minor:
+          type: integer
+        currency:
+          type: string
+        reason:
+          type: string
+          nullable: true
+        decision_reason:
+          type: string
+          nullable: true
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Токен из POST /auth/login
+    webhookSignature:
+      type: apiKey
+      in: header
+      name: X-Signature
+      description: 'HMAC-SHA256 тела: t=<unix>,v1=<hex>'
+    serviceToken:
+      type: apiKey
+      in: header
+      name: X-Service-Token
+      description: Служебный токен соседних сервисов
 paths:
   /health:
     get:
-      tags: [Служебное]
       summary: Проверка работоспособности
-      security: []
       responses:
         '200':
-          description: Сервис и база доступны
-          content:
-            application/json:
-              schema: {type: object, properties: {status: {type: string, enum: [ok]}}}
-              example: {status: ok}
-  # ======================= ЗАКАЗЫ И ОПЛАТА =======================
+          description: OK
+      security: []
+      tags:
+      - Ops
   /orders:
     post:
-      tags: [Заказы и оплата]
-      summary: Оформить заказ (R05–R07)
-      description: |
-        Фиксирует цену, резервирует места (для офлайн-тарифа с лимитом) на 15 минут и создаёт платёж у провайдера.
-        Если провайдер недоступен, заказ и резерв сохраняются, `payment.status = NEW`; платёж можно создать позже через
-        `POST /orders/{id}/payment`. Если недоступен каталог — `503`, заказ не создаётся.
+      summary: Оформить заказ (R05-R07), зарезервировать места и создать платёж у провайдера
+      description: 'Цена фиксируется на момент оформления. Если провайдер недоступен, заказ и резерв сохраняются,
+
+        `payment.status` = `NEW`; платёж можно создать позже через `POST /orders/{id}/payment`.
+
+        '
       parameters:
-        - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: '#/components/schemas/PlaceOrderRequest'}
-            examples:
-              online:
-                summary: Онлайн-билеты для организации
-                value: {edition_id: conf-2026, tariff_id: online, quantity: 2, organization: ООО Ромашка}
-              offline:
-                summary: Офлайн-билеты (с квотой)
-                value: {edition_id: conf-2026, tariff_id: offline, quantity: 3}
+            schema:
+              $ref: '#/components/schemas/PlaceOrder'
       responses:
         '201':
           description: Заказ создан
-          headers:
-            Idempotent-Replay: {$ref: '#/components/headers/IdempotentReplay'}
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/Order'}
-              example:
-                id: 6b0c2f1e-52a4-4d63-9f43-0f3a2c8c1a11
-                buyer_account_id: buyer-1
-                organization: ООО Ромашка
-                edition_id: conf-2026
-                tariff_id: online
-                kind: online
-                quantity: 2
-                unit_price_minor: 300000
-                total_minor: 600000
-                currency: RUB
-                status: AWAITING_PAYMENT
-                invoice_number: null
-                pay_before: '2026-12-14T10:15:00Z'
-                created_at: '2026-12-14T10:00:00Z'
-                updated_at: '2026-12-14T10:00:00Z'
-                payment:
-                  id: 0d7d1a9a-6d2c-4b5f-8f6e-7a1c3d9b2e10
-                  status: PENDING
-                  provider_payment_id: pay_3f2a9c1b7d4e
-                  pay_url: https://pay.example.test/pay_3f2a9c1b7d4e
-                  review_reason: null
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '409':
-          description: Запрос с этим `Idempotency-Key` ещё выполняется
-          content:
-            application/problem+json:
-              schema: {$ref: '#/components/schemas/Problem'}
+              schema:
+                $ref: '#/components/schemas/Order'
         '422':
-          description: |
-            Неверное тело (не JSON-объект, `quantity` не целое от 1 до 100, нет `edition_id`/`tariff_id`),
-            квота исчерпана (`code=quota_exhausted`) либо `Idempotency-Key` уже использован с другим телом
+          description: Неверные данные или квота исчерпана (code=quota_exhausted)
           content:
             application/problem+json:
-              schema: {$ref: '#/components/schemas/Problem'}
-              examples:
-                quota:
-                  value: {type: about:blank, title: Unprocessable request, status: 422, detail: not enough offline seats left for this tariff, code: quota_exhausted}
-                quantity:
-                  value: {type: about:blank, title: Unprocessable request, status: 422, detail: quantity must be an integer from 1 to 100}
-        '404':
-          description: Выпуск или тариф не найдены в каталоге
-          content:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Catalog недоступен
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: &id001
             application/problem+json:
-              schema: {$ref: '#/components/schemas/Problem'}
-              example: {type: about:blank, title: Not found, status: 404, detail: tariff not found}
-        '503': {$ref: '#/components/responses/Unavailable'}
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Нет токена или он недействителен
+          content: *id001
+      tags:
+      - Orders
     get:
-      tags: [Заказы и оплата]
       summary: Мои заказы и заказы моей организации
-      description: Заказы, где аккаунт покупатель, плюс заказы организации из `X-Organization`. Новые сверху.
       responses:
         '200':
-          description: Список заказов (может быть пустым)
+          description: OK
           content:
             application/json:
-              schema: {type: array, items: {$ref: '#/components/schemas/Order'}}
-        '401': {$ref: '#/components/responses/Unauthorized'}
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Order'
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '503':
+          description: Сервис перегружен или соседняя система недоступна (Retry-After)
+          content: *id001
+        '401':
+          description: Нет токена или он недействителен
+          content: *id001
+      tags:
+      - Orders
   /orders/{id}:
     get:
-      tags: [Заказы и оплата]
       summary: Состояние заказа, срок оплаты и платежа
       parameters:
-        - $ref: '#/components/parameters/IdPath'
+      - $ref: '#/components/parameters/Id'
       responses:
         '200':
-          description: Заказ
+          description: OK
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/Order'}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '404': {$ref: '#/components/responses/NotFound'}
+              schema:
+                $ref: '#/components/schemas/Order'
+        '404':
+          $ref: '#/components/responses/Problem'
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '503':
+          description: Сервис перегружен или соседняя система недоступна (Retry-After)
+          content: *id001
+        '401':
+          description: Нет токена или он недействителен
+          content: *id001
+      tags:
+      - Orders
   /orders/{id}/payment:
     post:
-      tags: [Заказы и оплата]
-      summary: Создать платёж заново
-      description: |
-        Для заказа в статусе `AWAITING_PAYMENT`: после сбоя провайдера (`payment.status = NEW`) или неудачной попытки (`FAILED`).
-        Если платёж уже создан и ожидает оплаты, повтор второй платёж не создаёт.
+      summary: Создать платёж заново (после сбоя провайдера или неудачной оплаты)
       parameters:
-        - $ref: '#/components/parameters/IdPath'
+      - $ref: '#/components/parameters/Id'
       responses:
         '200':
-          description: Заказ с актуальным платежом
+          description: Платёж создан
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/Order'}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '404': {$ref: '#/components/responses/NotFound'}
-        '409': {$ref: '#/components/responses/Conflict'}
-        '503': {$ref: '#/components/responses/Unavailable'}
+              schema:
+                $ref: '#/components/schemas/Order'
+        '409':
+          description: Заказ уже не ожидает оплаты
+        '503':
+          description: Провайдер недоступен
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '401':
+          description: Нет токена или он недействителен
+          content: *id001
+      tags:
+      - Orders
   /orders/{id}/invoice:
     post:
-      tags: [Заказы и оплата]
       summary: Выставить счёт на организацию (R06)
-      description: Только для заказов, оформленных от организации. Номер счёта присваивается один раз, повтор возвращает тот же номер.
       parameters:
-        - $ref: '#/components/parameters/IdPath'
+      - $ref: '#/components/parameters/Id'
       responses:
         '200':
           description: Счёт
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/Invoice'}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '404': {$ref: '#/components/responses/NotFound'}
-        '409': {$ref: '#/components/responses/Conflict'}
-        '422': {$ref: '#/components/responses/Unprocessable'}
+        '422':
+          description: Заказ оформлен не на организацию
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '503':
+          description: Сервис перегружен или соседняя система недоступна (Retry-After)
+          content: *id001
+        '401':
+          description: Нет токена или он недействителен
+          content: *id001
+      tags:
+      - Orders
   /orders/{id}/cancel:
     post:
-      tags: [Заказы и оплата]
-      summary: Отменить неоплаченный заказ
-      description: Резерв мест освобождается. Оплаченный, истёкший или уже отменённый заказ отменить нельзя.
+      summary: Отменить неоплаченный заказ, резерв освобождается
       parameters:
-        - $ref: '#/components/parameters/IdPath'
+      - $ref: '#/components/parameters/Id'
       responses:
         '200':
-          description: Заказ в статусе `CANCELLED`
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/Order'}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '404': {$ref: '#/components/responses/NotFound'}
-        '409': {$ref: '#/components/responses/Conflict'}
-  # ======================= ПРОВАЙДЕР =======================
+          description: Заказ отменён
+        '409':
+          description: Заказ уже оплачен или закрыт
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '503':
+          description: Сервис перегружен или соседняя система недоступна (Retry-After)
+          content: *id001
+        '401':
+          description: Нет токена или он недействителен
+          content: *id001
+      tags:
+      - Orders
   /payments/webhook:
     post:
-      tags: [Платёжный провайдер]
-      summary: Вебхук платёжного провайдера (R08)
-      description: |
-        Вызывается провайдером, аутентификации в демо нет. Обработка идемпотентна по `event_id`.
-        Статус платежа не откатывается: после `succeeded` запоздавшие `pending` и `failed` возвращают `ignored`.
-        Билеты выпускаются асинхронно после `confirmed`.
-      security: []
+      summary: Webhook платёжного провайдера (R08)
+      description: 'Идемпотентен по `event_id`. Повтор возвращает `duplicate`; запоздавшее `pending` или `failed` после успеха
+
+        возвращает `ignored`. Несовпадение суммы или оплата после освобождения резерва переводит платёж в `UNDER_REVIEW`.
+
+        '
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: '#/components/schemas/WebhookRequest'}
-            examples:
-              succeeded:
-                summary: Успешная оплата
-                value: {event_id: evt-0001, provider_payment_id: pay_3f2a9c1b7d4e, status: succeeded, amount_minor: 600000, currency: RUB}
-              wrong_amount:
-                summary: Сумма не совпала → разбор
-                value: {event_id: evt-0002, provider_payment_id: pay_3f2a9c1b7d4e, status: succeeded, amount_minor: 1, currency: RUB}
-              failed:
-                summary: Неудачная оплата
-                value: {event_id: evt-0003, provider_payment_id: pay_3f2a9c1b7d4e, status: failed, amount_minor: 600000, currency: RUB}
+            schema:
+              $ref: '#/components/schemas/Webhook'
       responses:
         '200':
-          description: Сообщение обработано
+          description: 'result: confirmed, duplicate, ignored, pending_noted, failed_recorded, under_review, unknown_payment'
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/WebhookResult'}
-              example: {result: confirmed}
+              schema:
+                type: object
+                properties:
+                  result:
+                    type: string
         '422':
-          description: Нет `event_id`, `provider_payment_id` или `status`, либо статус не из списка
-          content:
-            application/problem+json:
-              schema: {$ref: '#/components/schemas/Problem'}
-  # ======================= БИЛЕТЫ И ПРИГЛАШЕНИЯ =======================
+          $ref: '#/components/responses/Problem'
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '503':
+          description: Сервис перегружен или соседняя система недоступна (Retry-After)
+          content: *id001
+        '401':
+          description: Подпись отсутствует или неверна
+          content: *id001
+      tags:
+      - Integration
+      security:
+      - webhookSignature: []
   /orders/{id}/tickets:
     get:
-      tags: [Билеты и приглашения]
       summary: Билеты заказа и число свободных мест
-      description: До выпуска билетов (оплата ещё не подтверждена или воркер не отработал) список пуст.
       parameters:
-        - $ref: '#/components/parameters/IdPath'
+      - $ref: '#/components/parameters/Id'
       responses:
         '200':
-          description: Билеты заказа
+          description: OK
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/OrderTickets'}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '404': {$ref: '#/components/responses/NotFound'}
+              schema:
+                type: object
+                properties:
+                  order_id:
+                    type: string
+                  free_seats:
+                    type: integer
+                  tickets:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Ticket'
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '503':
+          description: Сервис перегружен или соседняя система недоступна (Retry-After)
+          content: *id001
+        '401':
+          description: Нет токена или он недействителен
+          content: *id001
+      tags:
+      - Tickets
   /me/tickets:
     get:
-      tags: [Билеты и приглашения]
       summary: Мои личные билеты (кабинет участника)
-      description: Билеты, закреплённые за аккаунтом. Покупатель не видит здесь билеты, пока не закрепил их за собой.
       responses:
         '200':
-          description: Личные билеты
+          description: OK
           content:
             application/json:
-              schema: {type: array, items: {$ref: '#/components/schemas/Ticket'}}
-        '401': {$ref: '#/components/responses/Unauthorized'}
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Ticket'
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '503':
+          description: Сервис перегружен или соседняя система недоступна (Retry-After)
+          content: *id001
+        '401':
+          description: Нет токена или он недействителен
+          content: *id001
+      tags:
+      - Tickets
   /tickets/{id}:
     get:
-      tags: [Билеты и приглашения]
-      summary: Билет
-      description: Виден покупателю (и его организации) и владельцу билета.
+      summary: Билет (виден покупателю заказа и владельцу)
       parameters:
-        - $ref: '#/components/parameters/IdPath'
+      - $ref: '#/components/parameters/Id'
       responses:
         '200':
-          description: Билет
+          description: OK
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/Ticket'}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '404': {$ref: '#/components/responses/NotFound'}
+              schema:
+                $ref: '#/components/schemas/Ticket'
+        '404':
+          $ref: '#/components/responses/Problem'
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '503':
+          description: Сервис перегружен или соседняя система недоступна (Retry-After)
+          content: *id001
+        '401':
+          description: Нет токена или он недействителен
+          content: *id001
+      tags:
+      - Tickets
   /orders/{id}/invitations:
     post:
-      tags: [Билеты и приглашения]
       summary: Пригласить человека на одно из оплаченных мест (R09)
-      description: "Приглашение не резервирует место: оно достаётся первому, кто принял. Приглашений можно отправить больше, чем свободных мест."
+      description: Приглашение не резервирует место, оно достаётся тому, кто принял первым.
       parameters:
-        - $ref: '#/components/parameters/IdPath'
+      - $ref: '#/components/parameters/Id'
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: '#/components/schemas/InviteRequest'}
+            schema:
+              type: object
+              required:
+              - invitee_contact
+              properties:
+                invitee_contact:
+                  type: string
+                  example: employee@company.test
       responses:
         '201':
           description: Приглашение отправлено
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/Invitation'}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '404': {$ref: '#/components/responses/NotFound'}
+              schema:
+                $ref: '#/components/schemas/Invitation'
         '409':
-          description: Билеты ещё не выпущены либо активное приглашение для этого контакта уже есть
-          content:
-            application/problem+json:
-              schema: {$ref: '#/components/schemas/Problem'}
-        '422': {$ref: '#/components/responses/Unprocessable'}
+          description: Билеты ещё не выпущены или такое приглашение уже есть
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '503':
+          description: Сервис перегружен или соседняя система недоступна (Retry-After)
+          content: *id001
+        '401':
+          description: Нет токена или он недействителен
+          content: *id001
+      tags:
+      - Tickets
   /invitations/{id}:
     get:
-      tags: [Билеты и приглашения]
-      summary: Приглашение
-      description: Видно покупателю заказа (и его организации) и приглашённому (совпадает `X-Account-Email`).
+      summary: Приглашение (видно покупателю и приглашённому)
       parameters:
-        - $ref: '#/components/parameters/IdPath'
+      - $ref: '#/components/parameters/Id'
       responses:
         '200':
-          description: Приглашение
+          description: OK
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/Invitation'}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '404': {$ref: '#/components/responses/NotFound'}
+              schema:
+                $ref: '#/components/schemas/Invitation'
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '503':
+          description: Сервис перегружен или соседняя система недоступна (Retry-After)
+          content: *id001
+        '401':
+          description: Нет токена или он недействителен
+          content: *id001
+      tags:
+      - Tickets
   /invitations/{id}/accept:
     post:
-      tags: [Билеты и приглашения]
-      summary: Принять приглашение и получить личный билет (R09)
-      description: |
-        Принимает аккаунт, чей `X-Account-Email` совпадает с `invitee_contact`. Место получает первый успевший;
-        при параллельном принятии проигравший получает `409` с `code=no_free_seat`.
+      summary: Принять приглашение в своём аккаунте и получить личный билет (R09)
       parameters:
-        - $ref: '#/components/parameters/IdPath'
+      - $ref: '#/components/parameters/Id'
       responses:
         '200':
-          description: Билет закреплён за участником
+          description: Билет назначен
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/Ticket'}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '403': {$ref: '#/components/responses/Forbidden'}
-        '404': {$ref: '#/components/responses/NotFound'}
+              schema:
+                $ref: '#/components/schemas/Ticket'
+        '403':
+          description: Приглашение отправлено на другой контакт
         '409':
-          description: Нет свободного места (`code=no_free_seat`), приглашение уже принято или отозвано
-          content:
-            application/problem+json:
-              schema: {$ref: '#/components/schemas/Problem'}
-        '410': {$ref: '#/components/responses/Gone'}
+          description: Нет свободного места (code=no_free_seat), приглашение уже принято или отозвано
+        '410':
+          description: Срок приглашения истёк
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '503':
+          description: Сервис перегружен или соседняя система недоступна (Retry-After)
+          content: *id001
+        '401':
+          description: Нет токена или он недействителен
+          content: *id001
+      tags:
+      - Tickets
   /invitations/{id}/revoke:
     post:
-      tags: [Билеты и приглашения]
       summary: Отозвать непринятое приглашение (R10)
-      description: Только покупатель заказа (или его организация). Отозвать можно приглашение в статусе `SENT`.
       parameters:
-        - $ref: '#/components/parameters/IdPath'
+      - $ref: '#/components/parameters/Id'
       responses:
         '200':
-          description: Приглашение в статусе `REVOKED`
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/Invitation'}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '404': {$ref: '#/components/responses/NotFound'}
-        '409': {$ref: '#/components/responses/Conflict'}
+          description: Приглашение отозвано
+        '409':
+          description: Приглашение уже не в статусе SENT
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '503':
+          description: Сервис перегружен или соседняя система недоступна (Retry-After)
+          content: *id001
+        '401':
+          description: Нет токена или он недействителен
+          content: *id001
+      tags:
+      - Tickets
   /tickets/{id}/replace:
     post:
-      tags: [Билеты и приглашения]
       summary: Заменить участника до использования билета (R10)
-      description: |
-        Только покупатель. Прежний владелец сразу теряет доступ, билет возвращается в `ISSUED`, а место закрепляется за новым
-        приглашением: общий приём чужих приглашений его не займёт. После использования билета — `409`, `code=ticket_used`,
-        замена идёт через поддержку.
+      description: Прежний владелец сразу теряет доступ, место закрепляется за новым приглашением.
       parameters:
-        - $ref: '#/components/parameters/IdPath'
+      - $ref: '#/components/parameters/Id'
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: '#/components/schemas/InviteRequest'}
+            schema:
+              type: object
+              required:
+              - invitee_contact
+              properties:
+                invitee_contact:
+                  type: string
       responses:
         '201':
-          description: Приглашение, закреплённое за этим местом
+          description: Новое приглашение
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/Invitation'}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '404': {$ref: '#/components/responses/NotFound'}
+              schema:
+                $ref: '#/components/schemas/Invitation'
         '409':
-          description: Билет использован (`code=ticket_used`) либо не в статусе `ASSIGNED`
-          content:
-            application/problem+json:
-              schema: {$ref: '#/components/schemas/Problem'}
-        '422': {$ref: '#/components/responses/Unprocessable'}
-  # ======================= ВОЗВРАТЫ =======================
+          description: Билет уже использован (code=ticket_used), замена через поддержку
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '503':
+          description: Сервис перегружен или соседняя система недоступна (Retry-After)
+          content: *id001
+        '401':
+          description: Нет токена или он недействителен
+          content: *id001
+      tags:
+      - Tickets
   /tickets/{id}/refund-requests:
     post:
-      tags: [Возвраты]
       summary: Запросить возврат по отдельному билету (R11)
-      description: Только покупатель. На билет может быть один активный запрос. После отказа можно запросить снова.
       parameters:
-        - $ref: '#/components/parameters/IdPath'
+      - $ref: '#/components/parameters/Id'
       requestBody:
-        required: true
-        description: Допустим пустой объект `{}`, но тело должно быть JSON-объектом
         content:
           application/json:
-            schema: {$ref: '#/components/schemas/RefundRequest'}
+            schema:
+              type: object
+              properties:
+                reason:
+                  type: string
       responses:
         '201':
           description: Запрос создан
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/RefundCase'}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '404': {$ref: '#/components/responses/NotFound'}
-        '409': {$ref: '#/components/responses/Conflict'}
-        '422':
-          description: Тело запроса не JSON-объект
-          content:
-            application/problem+json:
-              schema: {$ref: '#/components/schemas/Problem'}
+              schema:
+                $ref: '#/components/schemas/RefundCase'
+        '409':
+          description: Возврат по билету уже идёт
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '503':
+          description: Сервис перегружен или соседняя система недоступна (Retry-After)
+          content: *id001
+        '401':
+          description: Нет токена или он недействителен
+          content: *id001
+      tags:
+      - Tickets
   /refund-cases/{id}:
     get:
-      tags: [Возвраты]
       summary: Решение и состояние возврата
       parameters:
-        - $ref: '#/components/parameters/IdPath'
+      - $ref: '#/components/parameters/Id'
       responses:
         '200':
-          description: Заявка на возврат
+          description: OK
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/RefundCase'}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '404': {$ref: '#/components/responses/NotFound'}
-  # ======================= ПОДДЕРЖКА =======================
+              schema:
+                $ref: '#/components/schemas/RefundCase'
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '503':
+          description: Сервис перегружен или соседняя система недоступна (Retry-After)
+          content: *id001
+        '401':
+          description: Нет токена или он недействителен
+          content: *id001
+      tags:
+      - Tickets
   /support/payments:
     get:
-      tags: [Поддержка]
-      summary: Платежи (роль support)
-      description: Без фильтра — последние 200 платежей. Для очереди разбора используйте `status=UNDER_REVIEW`.
-      security:
-        - AccountId: []
-          Role: []
+      summary: Платежи на разборе (роль support)
       parameters:
-        - name: status
-          in: query
-          required: false
-          schema: {type: string, enum: [NEW, PENDING, CONFIRMED, UNDER_REVIEW, FAILED, REFUND_PENDING, REFUNDED]}
+      - name: status
+        in: query
+        schema:
+          type: string
+          example: UNDER_REVIEW
       responses:
         '200':
-          description: Платежи
-          content:
-            application/json:
-              schema: {type: array, items: {$ref: '#/components/schemas/Payment'}}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '403': {$ref: '#/components/responses/Forbidden'}
+          description: OK
+        '403':
+          $ref: '#/components/responses/Problem'
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '503':
+          description: Сервис перегружен или соседняя система недоступна (Retry-After)
+          content: *id001
+        '401':
+          description: Нет токена или он недействителен
+          content: *id001
+      tags:
+      - Support
   /support/payments/{id}/resolve:
     post:
-      tags: [Поддержка]
-      summary: Разобрать платёж на ручном разборе (R08, R30)
-      description: |
-        Только платёж в статусе `UNDER_REVIEW`. `issue_tickets` подтверждает оплату и выпускает билеты (если места ещё есть),
-        `refund` ставит возврат всей суммы платежа в очередь. Решение пишется в журнал аудита: автор, время, причина, прежнее значение.
-      security:
-        - AccountId: []
-          Role: []
+      summary: Разобрать платёж (R08, R30), решение пишется в журнал аудита
       parameters:
-        - $ref: '#/components/parameters/IdPath'
+      - $ref: '#/components/parameters/Id'
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: '#/components/schemas/ResolvePaymentRequest'}
+            schema:
+              type: object
+              required:
+              - decision
+              - reason
+              properties:
+                decision:
+                  type: string
+                  enum:
+                  - issue_tickets
+                  - refund
+                reason:
+                  type: string
       responses:
         '200':
-          description: Платёж обновлён (`CONFIRMED` или `REFUND_PENDING`)
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/Payment'}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '403': {$ref: '#/components/responses/Forbidden'}
-        '404': {$ref: '#/components/responses/NotFound'}
+          description: Платёж обновлён
         '409':
-          description: Платёж не на разборе, либо заказ уже оплачен или мест больше нет — выберите `refund`
-          content:
-            application/problem+json:
-              schema: {$ref: '#/components/schemas/Problem'}
-        '422': {$ref: '#/components/responses/Unprocessable'}
+          description: Платёж не на разборе, либо мест уже нет
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '503':
+          description: Сервис перегружен или соседняя система недоступна (Retry-After)
+          content: *id001
+        '401':
+          description: Нет токена или он недействителен
+          content: *id001
+      tags:
+      - Support
   /support/refund-cases/{id}/decision:
     post:
-      tags: [Поддержка]
-      summary: Решение по возврату билета (R11, R30)
-      description: |
-        `approve` сразу закрывает доступ по билету (`REFUNDED`), заявка получает `APPROVED`; деньги возвращаются асинхронно
-        и при недоступном провайдере повторяются с задержкой, после чего заявка становится `EXECUTED`.
-        Возврат использованного билета требует `allow_used: true`.
-      security:
-        - AccountId: []
-          Role: []
+      summary: Решение по возврату (R11, R30)
+      description: '`approve` сразу закрывает доступ по билету; деньги возвращаются асинхронно (при недоступности провайдера
+
+        возврат ждёт и повторяется). Возврат использованного билета требует `allow_used: true`.
+
+        '
       parameters:
-        - $ref: '#/components/parameters/IdPath'
+      - $ref: '#/components/parameters/Id'
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: '#/components/schemas/RefundDecisionRequest'}
-            examples:
-              approve: {value: {decision: approve, reason: ок}}
-              reject: {value: {decision: reject, reason: поздно}}
-              approve_used: {value: {decision: approve, reason: исключение, allow_used: true}}
+            schema:
+              type: object
+              required:
+              - decision
+              - reason
+              properties:
+                decision:
+                  type: string
+                  enum:
+                  - approve
+                  - reject
+                reason:
+                  type: string
+                allow_used:
+                  type: boolean
       responses:
         '200':
           description: Решение принято
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/RefundCase'}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '403': {$ref: '#/components/responses/Forbidden'}
-        '404': {$ref: '#/components/responses/NotFound'}
+              schema:
+                $ref: '#/components/schemas/RefundCase'
         '409':
-          description: Заявка уже решена либо билет использован (`code=ticket_used`)
-          content:
-            application/problem+json:
-              schema: {$ref: '#/components/schemas/Problem'}
-        '422': {$ref: '#/components/responses/Unprocessable'}
+          description: Возврат уже решён или билет использован (code=ticket_used)
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '503':
+          description: Сервис перегружен или соседняя система недоступна (Retry-After)
+          content: *id001
+        '401':
+          description: Нет токена или он недействителен
+          content: *id001
+      tags:
+      - Support
   /support/tickets/{id}/replace:
     post:
-      tags: [Поддержка]
-      summary: Ручная замена владельца билета, в том числе после использования (R10, R30)
-      description: Возвращённый билет заменить нельзя (`409`). В журнале аудита сохраняются автор, время, причина и прежний владелец.
-      security:
-        - AccountId: []
-          Role: []
+      summary: Ручная замена владельца, в том числе после использования (R10, R30)
       parameters:
-        - $ref: '#/components/parameters/IdPath'
+      - $ref: '#/components/parameters/Id'
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: '#/components/schemas/SupportReplaceRequest'}
+            schema:
+              type: object
+              required:
+              - new_owner_account_id
+              - reason
+              properties:
+                new_owner_account_id:
+                  type: string
+                reason:
+                  type: string
       responses:
         '200':
-          description: Билет с новым владельцем
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/Ticket'}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '403': {$ref: '#/components/responses/Forbidden'}
-        '404': {$ref: '#/components/responses/NotFound'}
-        '409': {$ref: '#/components/responses/Conflict'}
-        '422': {$ref: '#/components/responses/Unprocessable'}
+          description: Владелец заменён, в аудите автор, время, причина и прежнее значение
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '503':
+          description: Сервис перегружен или соседняя система недоступна (Retry-After)
+          content: *id001
+        '401':
+          description: Нет токена или он недействителен
+          content: *id001
+      tags:
+      - Support
   /support/tickets/{id}/history:
     get:
-      tags: [Поддержка]
       summary: История билета
-      security:
-        - AccountId: []
-          Role: []
       parameters:
-        - $ref: '#/components/parameters/IdPath'
+      - $ref: '#/components/parameters/Id'
       responses:
         '200':
-          description: Записи истории по порядку
-          content:
-            application/json:
-              schema: {type: array, items: {$ref: '#/components/schemas/TicketHistoryEntry'}}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '403': {$ref: '#/components/responses/Forbidden'}
+          description: OK
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '503':
+          description: Сервис перегружен или соседняя система недоступна (Retry-After)
+          content: *id001
+        '401':
+          description: Нет токена или он недействителен
+          content: *id001
+      tags:
+      - Support
   /support/events:
     get:
-      tags: [Поддержка]
-      summary: Журнал событий outbox (отладка)
-      description: Последние события сервиса, новые первыми. Показывает, опубликовано ли событие и сколько было попыток.
-      security:
-        - AccountId: []
-          Role: []
+      summary: Журнал событий outbox (для поддержки и отладки)
       parameters:
-        - name: limit
-          in: query
-          required: false
-          schema: {type: integer, default: 100, minimum: 1, maximum: 500}
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          default: 100
+          maximum: 500
       responses:
         '200':
-          description: События
-          content:
-            application/json:
-              schema: {type: array, items: {$ref: '#/components/schemas/OutboxEvent'}}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '403': {$ref: '#/components/responses/Forbidden'}
-  # ======================= СОБЫТИЯ =======================
+          description: OK
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '503':
+          description: Сервис перегружен или соседняя система недоступна (Retry-After)
+          content: *id001
+        '401':
+          description: Нет токена или он недействителен
+          content: *id001
+      tags:
+      - Support
   /internal/events:
     post:
-      tags: [События]
-      summary: Вход для событий соседних сервисов (Access присылает TicketUsed)
-      description: |
-        Билет в статусе `ASSIGNED` становится `USED`. Обработка идемпотентна по `event_id`.
-        В демо аутентификации нет; в реальной системе вход закрывается сетевой политикой или сервисным токеном.
+      summary: Вход для событий соседних сервисов, Access присылает TicketUsed
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - event_id
+              - type
+              - payload
+              properties:
+                event_id:
+                  type: string
+                type:
+                  type: string
+                  enum:
+                  - TicketUsed
+                payload:
+                  type: object
+                  required:
+                  - ticket_id
+                  properties:
+                    ticket_id:
+                      type: string
+      responses:
+        '202':
+          description: Принято
+        '429':
+          description: Превышен лимит запросов на аккаунт (Retry-After)
+          content: *id001
+        '503':
+          description: Сервис перегружен или соседняя система недоступна (Retry-After)
+          content: *id001
+        '403':
+          description: Неверный служебный токен
+          content: *id001
+      security:
+      - serviceToken: []
+      tags:
+      - Integration
+  /auth/register:
+    post:
+      tags:
+      - Identity (демо-мок)
+      summary: Регистрация (демо-Identity)
+      security: []
+      description: Пароль 12-128 символов, не из списка частых и не совпадает с почтой. Хранится только хеш scrypt с солью. Роль support при регистрации
+        выбрать нельзя.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - email
+              - password
+              properties:
+                email:
+                  type: string
+                  example: buyer@company.test
+                password:
+                  type: string
+                  minLength: 12
+                  maxLength: 128
+                  example: correct horse battery 42
+                organization:
+                  type: string
+                  nullable: true
+                  example: ООО Ромашка
+      responses:
+        '201':
+          description: Аккаунт создан
+        '409':
+          description: Почта уже занята
+          content: *id001
+        '422':
+          description: Пароль или почта не прошли проверку
+          content: *id001
+  /auth/login:
+    post:
+      tags:
+      - Identity (демо-мок)
+      summary: Вход, выдаёт JWT
       security: []
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: '#/components/schemas/TicketUsedEvent'}
+            schema:
+              type: object
+              required:
+              - email
+              - password
+              properties:
+                email:
+                  type: string
+                password:
+                  type: string
+      responses:
+        '200':
+          description: access_token, token_type=Bearer, expires_in
+        '401':
+          description: Неверная почта или пароль (одинаковый ответ в обоих случаях)
+          content: *id001
+        '429':
+          description: Аккаунт заблокирован на 15 минут после 5 неверных попыток
+          content: *id001
+  /auth/me:
+    get:
+      tags:
+      - Identity (демо-мок)
+      summary: Данные из токена
+      responses:
+        '200':
+          description: sub, email, role, org, exp
+        '401':
+          description: Токен недействителен
+          content: *id001
+  /health/ready:
+    get:
+      tags:
+      - Ops
+      summary: 'Готовность: размер очереди событий и «мёртвые» события'
+      security: []
+      responses:
+        '200':
+          description: outbox_pending, outbox_dead, статистика кэша каталога
+  /support/orders/{id}/timeline:
+    get:
+      tags:
+      - Support
+      summary: 'Сага заказа: шаги по событиям и состояния всех участников'
+      parameters:
+      - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: state (order, reservation, payment, tickets, refunds) и steps
+        '403':
+          description: Нужна роль support
+          content: *id001
+        '404':
+          description: Заказ не найден
+          content: *id001
+  /support/events/{id}/requeue:
+    post:
+      tags:
+      - Support
+      summary: Вернуть «мёртвое» событие в очередь публикации
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+        description: row_id из GET /support/events
+      responses:
+        '200':
+          description: Событие снова в очереди
+        '409':
+          description: Событие не найдено или уже опубликовано
+          content: *id001
+  /demo/simulate-payment:
+    post:
+      tags:
+      - Demo
+      summary: Мок провайдера присылает подписанный webhook по платежу заказа
+      description: 'Только при DEMO_MODE=1. success: оплата прошла; duplicate: то же сообщение дважды; stale_pending: успех и запоздавшее «ожидание»;
+        wrong_amount: сумма не совпала (платёж уйдёт на разбор).'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - order_id
+              properties:
+                order_id:
+                  type: string
+                scenario:
+                  type: string
+                  default: success
+                  enum:
+                  - success
+                  - duplicate
+                  - stale_pending
+                  - pending
+                  - failed
+                  - wrong_amount
+      responses:
+        '200':
+          description: Что отправил провайдер и что ответил сервис
+        '409':
+          description: Платёж у провайдера ещё не создан
+          content: *id001
+  /demo/provider-availability:
+    post:
+      tags:
+      - Demo
+      summary: Включить или выключить мок платёжного провайдера (роль support)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - available
+              properties:
+                available:
+                  type: boolean
+      responses:
+        '200':
+          description: OK
+        '403':
+          description: Нужна роль support
+          content: *id001
+  /demo/ticket-used:
+    post:
+      tags:
+      - Demo
+      summary: Имитировать событие TicketUsed от Access (роль support)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - ticket_id
+              properties:
+                ticket_id:
+                  type: string
       responses:
         '202':
           description: Принято
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/EventAccepted'}
-        '422':
-          description: "Ожидается `{event_id, type: TicketUsed, payload: {ticket_id}}`"
-          content:
-            application/problem+json:
-              schema: {$ref: '#/components/schemas/Problem'}
+        '403':
+          description: Нужна роль support
+          content: *id001
+tags:
+- name: Identity (демо-мок)
+- name: Orders
+- name: Tickets
+- name: Support
+- name: Integration
+- name: Demo
+- name: Ops
+security:
+- bearerAuth: []

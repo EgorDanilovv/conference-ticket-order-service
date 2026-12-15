@@ -59,6 +59,7 @@ class RabbitBus:
         if self.conn is None or self.conn.is_closed:
             self.conn = self.pika.BlockingConnection(self.pika.URLParameters(self.url))
             self.ch = self.conn.channel()
+            self.ch.confirm_delivery()  # брокер подтверждает приём; при переполнении очереди (reject-publish) будет исключение
             self.ch.exchange_declare(self.exchange, exchange_type="topic", durable=True)
         return self.ch
 
@@ -71,6 +72,27 @@ class RabbitBus:
         except Exception:
             self.conn = None
             raise
+
+
+class KafkaBus:
+    """Публикация в Kafka (confluent-kafka): ключ партиции = идентификатор агрегата, поэтому события одного заказа
+    или билета сохраняют порядок. Идемпотентный продюсер и acks=all. Не проверялась без Kafka: включается при KAFKA_BOOTSTRAP."""
+
+    def __init__(self, bootstrap, topic="conference.events"):
+        from confluent_kafka import Producer  # импорт здесь, чтобы библиотека не требовалась для тестов
+        self.topic = topic
+        self.producer = Producer({"bootstrap.servers": bootstrap, "enable.idempotence": True, "acks": "all",
+                                  "delivery.timeout.ms": 10000})
+
+    def publish(self, ctx, envelope):
+        errors = []
+        key = envelope["payload"].get("order_id") or envelope["payload"].get("ticket_id") or envelope["event_id"]
+        self.producer.produce(self.topic, key=str(key), value=json.dumps(envelope, ensure_ascii=False).encode(),
+                              headers=[("event_type", envelope["type"].encode())],
+                              on_delivery=lambda err, msg: errors.append(err) if err else None)
+        self.producer.flush(10)
+        if errors:
+            raise RuntimeError(f"kafka delivery failed: {errors[0]}")
 
 
 class CompositeBus:
@@ -92,22 +114,50 @@ def envelope(row):
     }
 
 
-def dispatch_outbox(ctx, limit=100):
-    """Публикует неотправленные события. При сбое обработчика событие остаётся и повторится."""
+def dispatch_outbox(ctx, limit=None):
+    """Публикует пачку неотправленных событий. При сбое обработчика или брокера событие остаётся в outbox
+    и повторится; после outbox_max_attempts неудач оно считается «мёртвым» и ждёт ручного разбора."""
+    limit = limit or ctx.settings.outbox_batch_size
     with ctx.db.read() as c:
-        rows = many(c, "SELECT * FROM outbox WHERE published_at IS NULL ORDER BY id LIMIT ?", (limit,))
-    done = 0
+        rows = many(c, "SELECT * FROM outbox WHERE published_at IS NULL AND attempts < ? ORDER BY id LIMIT ?",
+                    (ctx.settings.outbox_max_attempts, limit))
+    ok, failed = [], []
     for r in rows:
         env = envelope(r)
         try:
             ctx.bus.publish(ctx, env)
-        except Exception as exc:  # обработчик упал: повторим позже, обработчики идемпотентны
+        except Exception as exc:  # обработчики идемпотентны, повтор безопасен
             log.warning("event %s %s failed: %s", r["type"], r["event_id"], exc)
-            with ctx.db.tx() as c:
-                c.execute("UPDATE outbox SET attempts=attempts+1,last_error=? WHERE id=?", (str(exc)[:300], r["id"]))
+            failed.append((str(exc)[:300], r["id"]))
             continue
+        ok.append(r["id"])
+        log.debug("event %s %s", r["type"], json.dumps(env["payload"], ensure_ascii=False))
+    if ok or failed:
+        now = iso(ctx.now())
         with ctx.db.tx() as c:
-            c.execute("UPDATE outbox SET published_at=? WHERE id=?", (iso(ctx.now()), r["id"]))
-        log.info("event %s %s", r["type"], json.dumps(env["payload"], ensure_ascii=False))
-        done += 1
-    return done
+            c.executemany("UPDATE outbox SET published_at=? WHERE id=?", [(now, i) for i in ok])
+            c.executemany("UPDATE outbox SET attempts=attempts+1,last_error=? WHERE id=?", failed)
+    return len(ok)
+
+
+def drain_outbox(ctx, max_batches=40):
+    """Публикует события пачками, пока они есть (но не бесконечно, чтобы воркер успевал заниматься сроками)."""
+    total = 0
+    for _ in range(max_batches):
+        n = dispatch_outbox(ctx)
+        total += n
+        if n < ctx.settings.outbox_batch_size:
+            break
+    return total
+
+
+def outbox_stats(ctx):
+    with ctx.db.read() as c:
+        pending = c.execute("SELECT COUNT(*) FROM outbox WHERE published_at IS NULL AND attempts < ?", (ctx.settings.outbox_max_attempts,)).fetchone()[0]
+        dead = c.execute("SELECT COUNT(*) FROM outbox WHERE published_at IS NULL AND attempts >= ?", (ctx.settings.outbox_max_attempts,)).fetchone()[0]
+    return {"pending": pending, "dead": dead}
+
+
+def requeue_event(ctx, event_row_id):
+    with ctx.db.tx() as c:
+        return c.execute("UPDATE outbox SET attempts=0,last_error=NULL WHERE id=? AND published_at IS NULL", (event_row_id,)).rowcount == 1

@@ -1,7 +1,7 @@
 """Модуль Ticketing: билеты, приглашения, замена участника, возврат билета."""
 import uuid
 
-from . import audit
+from . import audit, validation as v
 from .auth import owns_order, require_support
 from .db import many, one
 from .errors import Conflict, Forbidden, Gone, NotFound, Unprocessable
@@ -111,9 +111,7 @@ def _create_invitation(c, now, ctx, order_id, ticket_id, contact, actor_id):
 
 
 def invite(ctx, order_id, actor, contact):
-    contact = (contact or "").strip().lower()
-    if not contact:
-        raise Unprocessable("invitee_contact is required")
+    contact = v.email(contact, "invitee_contact")
     now = ctx.now()
     with ctx.db.tx() as c:
         o = one(c, "SELECT buyer_account_id, organization, status FROM orders_orders WHERE id=?", (order_id,))
@@ -204,9 +202,7 @@ def expire_invitations(ctx):
 # ---------- замена участника ----------
 
 def replace_participant(ctx, ticket_id, actor, new_contact):
-    new_contact = (new_contact or "").strip().lower()
-    if not new_contact:
-        raise Unprocessable("invitee_contact is required")
+    new_contact = v.email(new_contact, "invitee_contact")
     now = ctx.now()
     with ctx.db.tx() as c:
         t = _load_ticket(c, ticket_id, actor, buyer_only=True)
@@ -226,8 +222,8 @@ def replace_participant(ctx, ticket_id, actor, new_contact):
 
 def support_replace(ctx, ticket_id, actor, new_owner_account_id, reason):
     require_support(actor)
-    if not reason or not new_owner_account_id:
-        raise Unprocessable("new_owner_account_id and reason are required")
+    new_owner_account_id = v.slug(new_owner_account_id, "new_owner_account_id")
+    reason = v.text(reason, "reason", 500, multiline=True)
     now = ctx.now()
     with ctx.db.tx() as c:
         t = one(c, "SELECT * FROM ticketing_tickets WHERE id=?", (ticket_id,))
@@ -264,6 +260,7 @@ def _case_view(r):
 
 
 def request_refund(ctx, ticket_id, actor, reason):
+    reason = v.text(reason, "reason", 500, required=False, multiline=True)
     now = ctx.now()
     with ctx.db.tx() as c:
         t = _load_ticket(c, ticket_id, actor, buyer_only=True)
@@ -294,8 +291,7 @@ def decide_refund(ctx, case_id, actor, decision, reason, allow_used=False):
     require_support(actor)
     if decision not in ("approve", "reject"):
         raise Unprocessable("decision must be approve or reject")
-    if not reason:
-        raise Unprocessable("reason is required")
+    reason = v.text(reason, "reason", 500, multiline=True)
     now = ctx.now()
     with ctx.db.tx() as c:
         r = one(c, "SELECT * FROM ticketing_refund_cases WHERE id=?", (case_id,))

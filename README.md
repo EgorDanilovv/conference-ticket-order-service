@@ -28,7 +28,7 @@
 
 ```bash
 pip install -r requirements.txt
-python -m scripts.run_local        # сервис :8090, мок каталога :8101, мок провайдера :8102
+python -m scripts.run_local        # сервис :8000, мок каталога :8101, мок провайдера :8102
 python -m scripts.demo             # в другом терминале: сценарий демо с выводом шагов
 ```
 
@@ -49,30 +49,24 @@ curl -X POST localhost:8102/admin/payments/<provider_payment_id>/webhook -H 'Con
 curl -X POST localhost:8102/admin/availability -H 'Content-Type: application/json' -d '{"available": false}'
 ```
 
-Идентификация в демо заменена заголовками (заглушка Identity): `X-Account-Id` (обязателен), `X-Account-Email`, `X-Role: support` для поддержки, `X-Organization` (URL-кодировка).
+### Swagger и Postman
 
-```bash
-curl -X POST localhost:8090/orders -H 'X-Account-Id: buyer-1' -H 'Content-Type: application/json' \
-     -d '{"edition_id":"conf-2026","tariff_id":"offline","quantity":2}'
-```
+После `python -m scripts.run_local` откройте **http://localhost:8000/docs** (Swagger UI, нужен интернет для загрузки страницы):
 
-### Swagger UI
+1. `POST /auth/register` (почта и пароль не короче 12 символов), затем `POST /auth/login`, скопируйте `access_token`.
+2. Кнопка **Authorize**, вставьте токен. Роль поддержки: `support@demo.test` / `Support-demo-2026!`.
+3. Дальше любые запросы: `POST /orders`, `POST /demo/simulate-payment` (провайдер присылает подписанный webhook), `POST /orders/{id}/invitations` и так далее.
 
-```bash
-python -m scripts.swagger_ui      # http://localhost:8081
-```
+Postman: **Import** файла `docs/postman_collection.json` (32 запроса с проверками, токены и id сохраняются сами) или `docs/openapi.yaml`.
 
-Страница Swagger UI подгружается с CDN, спецификация читается из `docs/openapi.yaml` при каждом открытии. Запросы «Try it out» идут через встроенный прокси `/api` на сервис (по умолчанию `http://localhost:8090`, меняется переменной `SERVICE_URL`). Перед запросами нажмите **Authorize** и задайте заголовки идентификации: `X-Account-Id`, `X-Account-Email`, `X-Organization` (URL-кодировка), при необходимости `X-Role: support`.
-
-### Postman-коллекция
-
-В `postman/` лежат коллекция и окружение *Ticket Order: local*. Импортируйте оба файла в Postman, выберите окружение и запустите Collection Runner. В окружении `baseUrl` указывает на сервис: `http://localhost:8090`.
+Демо-эндпоинты (`/auth/*`, `/demo/*`) работают только при `DEMO_MODE=1` (включено в `run_local` и `docker-compose.yml`).
 
 ## Документация интеграций
 
 - REST: [docs/openapi.yaml](docs/openapi.yaml), открыть в любом просмотрщике OpenAPI.
 - События: [docs/asyncapi.yaml](docs/asyncapi.yaml). Доставка at-least-once через outbox, потребители дедуплицируют по `event_id`.
 - `make contracts` проверяет, что оба файла совпадают с кодом (маршруты и опубликованные события).
+- Интерактивно: Swagger UI на `/docs`, коллекция Postman `docs/postman_collection.json`.
 
 ## Проверки
 
@@ -80,11 +74,13 @@ python -m scripts.swagger_ui      # http://localhost:8081
 python -m unittest discover -s tests -t . -v      # или: make test
 ```
 
-52 теста, внешних зависимостей не требуют:
+80 тестов, внешних зависимостей не требуют:
 
 - `test_orders_payments.py`: цена и срок, квота, истечение и отмена резерва, повтор и запоздавшее сообщение об оплате, несовпадение суммы, оплата после освобождения резерва и разбор поддержкой, сбой провайдера и каталога, права доступа.
 - `test_ticketing.py`: выпуск ровно N билетов, приглашения, **гонка за последнее место** (параллельные потоки), параллельные дубли webhook, оплата против истечения срока, замена до и после использования, возврат одного билета, возврат при недоступном провайдере, повторная доставка события.
 - `test_api_scenario.py`: основной сценарий и ошибки через HTTP API, problem+json, Idempotency-Key, роли.
+- `test_security.py`: пароли (политика, хеш с солью, блокировка), токены (8 видов подделки), роли, подпись webhook, вредоносные строки, формат данных, лимит запросов, заголовки безопасности.
+- `test_resilience.py`: кэш каталога, переполнение очереди запросов и событий, «мёртвые» события, бронь, сага заказа.
 - `test_integration_http.py`: сервис и оба мока как отдельные HTTP-серверы, настоящие HTTP-клиенты, webhook провайдера, повтор возврата после восстановления провайдера.
 
 ## Устройство
@@ -96,12 +92,12 @@ ticket_order/
   ticketing.py    модуль Ticketing: билеты, приглашения, замена, возврат билета
   outbox.py       outbox/inbox, шина событий (локальная; RabbitMQ при RABBIT_URL)
   worker.py       воркер: публикация событий, сроки резерва и приглашений, повтор возвратов
+  security.py     JWT, подпись webhook, лимиты запросов; validation.py: проверка входных данных
   clients.py      клиенты Catalog и платёжного провайдера
   db.py           схема; таблицы orders_* и ticketing_* соответствуют схемам orders и ticketing
-mocks/            мок каталога и платёжного провайдера
-scripts/          run_local, demo, swagger_ui, check_contracts
+mocks/            мок каталога, платёжного провайдера и Identity (пароли, токены)
+scripts/          run_local, demo, loadtest, check_contracts, make_postman
 tests/            проверки
-postman/          коллекция и окружение Postman
 docs/             openapi.yaml, asyncapi.yaml, ai/
 ```
 
@@ -109,15 +105,15 @@ docs/             openapi.yaml, asyncapi.yaml, ai/
 
 ## Допущения и ограничения
 
+- Безопасность, кэш, сага, бронь, поведение при перегрузке и результаты нагрузочных проверок: [docs/security-and-scalability.md](docs/security-and-scalability.md).
 - **Стек.** Реализовано на Python и Flask с SQLite (режим WAL, `BEGIN IMMEDIATE`), а не FastAPI и PostgreSQL из C4: так проверялось без внешних зависимостей. Слой хранения изолирован в `db.py`; в PostgreSQL условные `UPDATE` остаются, а `BEGIN IMMEDIATE` заменяется на `SELECT ... FOR UPDATE`.
 - **Брокер.** Модули общаются через локальную шину внутри процесса. Класс `RabbitBus` публикует события во внешний брокер для Access, Notifications, Analytics при заданном `RABBIT_URL`; он **не проверялся** на живом RabbitMQ.
 - **Docker.** `Dockerfile` и `docker-compose.yml` написаны, но в среде разработки образы не собирались; проверен запуск `python -m scripts.run_local` и тесты.
-- **Порт сервиса.** По умолчанию локальный запуск использует `8090` (в `docker-compose.yml` остаётся `8000` — там внутренний порт свободен). Порт меняется переменной `PORT`.
 - Срок приглашения 7 дней и срок резерва 15 минут (`INVITATION_TTL_SECONDS`, `RESERVATION_TTL_SECONDS`): допущения для согласования.
 - Приглашения не резервируют место, их можно отправить больше, чем свободных мест; приём решает первый успевший.
 - Возврат использованного билета требует явного `allow_used: true` у поддержки; политика не согласована с преподавателем.
 - Возвращённое офлайн-место в квоту не возвращается (политика не определена).
-- Идентификация и роли (`X-Account-Id`, `X-Role`) заглушка, не защита: в реальной системе здесь проверка JWT от Identity.
+- Identity мок: пароли и токены выдаёт демо-модуль (`mocks/identity.py`); сервис заказов только проверяет подпись JWT. Режим `AUTH_MODE=headers` (заголовки вместо токена) существует лишь для тестов и небезопасен.
 - Платёж создаётся у провайдера отдельным вызовом после сохранения заказа; при сбое между сохранением и вызовом заказ остаётся без платежа, и его создаёт `POST /orders/{id}/payment`.
 - Один процесс записи: SQLite подходит для демо и нагрузки до десятков заказов в минуту (допущение NFR).
 

@@ -3,7 +3,7 @@ import hashlib
 import json
 import uuid
 
-from . import audit
+from . import audit, validation as v
 from .auth import owns_order, require_support
 from .db import many, one
 from .errors import (CatalogUnavailable, Conflict, NotFound, ProviderUnavailable, ServiceUnavailable,
@@ -32,6 +32,7 @@ def _order_payload(conn, order):
     out = dict(order)
     out.pop("quota_key", None)
     out["payment"] = pay
+    out["reservation"] = one(conn, "SELECT status,quantity,expires_at FROM orders_reservations WHERE order_id=?", (order["id"],))
     return out
 
 
@@ -61,10 +62,10 @@ def request_hash(body):
 
 
 def place_order(ctx, actor, edition_id, tariff_id, quantity, organization=None):
-    if not isinstance(quantity, int) or isinstance(quantity, bool) or not 1 <= quantity <= ctx.settings.max_quantity_per_order:
-        raise Unprocessable(f"quantity must be an integer from 1 to {ctx.settings.max_quantity_per_order}")
-    if not edition_id or not tariff_id:
-        raise Unprocessable("edition_id and tariff_id are required")
+    edition_id, tariff_id = v.slug(edition_id, "edition_id"), v.slug(tariff_id, "tariff_id")
+    organization = v.text(organization, "organization", 120, required=False)
+    quantity = v.integer(quantity, "quantity", 1, ctx.settings.max_quantity_per_order)
+    ctx.check_backlog()
     try:
         tariff = ctx.catalog.get_tariff(edition_id, tariff_id)
     except CatalogUnavailable as exc:
@@ -91,6 +92,8 @@ def place_order(ctx, actor, edition_id, tariff_id, quantity, organization=None):
              iso(plus(now, ctx.settings.reservation_ttl_seconds)), iso(now), iso(now)))
         c.execute("INSERT INTO orders_payments(id,order_id,amount_minor,currency,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
                   (_uid(), order_id, unit * quantity, tariff.get("currency", "RUB"), P_NEW, iso(now), iso(now)))
+        c.execute("INSERT INTO orders_reservations(order_id,quota_key,quantity,status,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                  (order_id, quota_key, quantity, "ACTIVE", iso(plus(now, ctx.settings.reservation_ttl_seconds)), iso(now), iso(now)))
         emit(c, now, "OrderPlaced", {"order_id": order_id, "buyer_account_id": actor.account_id, "organization": organization,
                                       "edition_id": edition_id, "tariff_id": tariff_id, "quantity": quantity,
                                       "unit_price_minor": unit, "total_minor": unit * quantity})
@@ -154,9 +157,14 @@ def invoice(ctx, order_id, actor):
 
 # ---------- отмена и срок ----------
 
-def _release(conn, order):
+def _release(conn, order, now):
     if order["quota_key"]:
         conn.execute("UPDATE orders_quota SET reserved=reserved-? WHERE key=?", (order["quantity"], order["quota_key"]))
+    conn.execute("UPDATE orders_reservations SET status='RELEASED',updated_at=? WHERE order_id=? AND status='ACTIVE'", (iso(now), order["id"]))
+
+
+def _convert_reservation(conn, order_id, now):
+    conn.execute("UPDATE orders_reservations SET status='CONVERTED',updated_at=? WHERE order_id=?", (iso(now), order_id))
 
 
 def cancel_order(ctx, order_id, actor):
@@ -167,7 +175,7 @@ def cancel_order(ctx, order_id, actor):
                         (CANCELLED, iso(now), order_id, AWAITING))
         if cur.rowcount != 1:
             raise Conflict(f"order is {o['status']}, only unpaid orders can be cancelled")
-        _release(c, o)
+        _release(c, o, now)
         emit(c, now, "OrderCancelled", {"order_id": order_id})
         emit(c, now, "ReservationReleased", {"order_id": order_id, "reason": "cancelled", "quantity": o["quantity"]})
     return get_order(ctx, order_id, actor)
@@ -184,7 +192,7 @@ def expire_reservations(ctx):
             cur = c.execute("UPDATE orders_orders SET status=?,updated_at=? WHERE id=? AND status=?", (EXPIRED, iso(now), oid, AWAITING))
             if cur.rowcount != 1:
                 continue  # оплата успела раньше
-            _release(c, o)
+            _release(c, o, now)
             emit(c, now, "OrderExpired", {"order_id": oid})
             emit(c, now, "ReservationReleased", {"order_id": oid, "reason": "expired", "quantity": o["quantity"]})
             n += 1
@@ -217,11 +225,13 @@ def _to_review(conn, now, payment, reason):
 
 
 def handle_webhook(ctx, p):
-    for f in ("event_id", "provider_payment_id", "status"):
-        if not p.get(f):
-            raise Unprocessable(f"{f} is required")
-    if p["status"] not in ("pending", "succeeded", "failed"):
+    v.event_id(p.get("event_id"), "event_id")
+    v.event_id(p.get("provider_payment_id"), "provider_payment_id")
+    if p.get("status") not in ("pending", "succeeded", "failed"):
         raise Unprocessable("status must be pending, succeeded or failed")
+    v.integer(p.get("amount_minor"), "amount_minor", 0, required=False)
+    if p.get("currency") is not None:
+        v.currency(p["currency"], "currency")
     now = ctx.now()
     with ctx.db.tx() as c:
         if c.execute("INSERT OR IGNORE INTO orders_webhooks(event_id,received_at) VALUES(?,?)", (p["event_id"], iso(now))).rowcount != 1:
@@ -256,6 +266,7 @@ def _apply_webhook(c, now, pay, p):
         _to_review(c, now, pay, "order_changed")
         return "under_review"
     _sell(c, order, from_reserved=True)
+    _convert_reservation(c, order["id"], now)
     c.execute("UPDATE orders_payments SET status=?,updated_at=? WHERE id=?", (P_CONFIRMED, iso(now), pay["id"]))
     emit(c, now, "PaymentConfirmed", _confirm_event(order, pay["id"], False))
     return "confirmed"
@@ -273,8 +284,7 @@ def resolve_payment(ctx, payment_id, actor, decision, reason):
     require_support(actor)
     if decision not in ("issue_tickets", "refund"):
         raise Unprocessable("decision must be issue_tickets or refund")
-    if not reason:
-        raise Unprocessable("reason is required")
+    reason = v.text(reason, "reason", 500, multiline=True)
     now = ctx.now()
     with ctx.db.tx() as c:
         pay = one(c, "SELECT * FROM orders_payments WHERE id=?", (payment_id,))
@@ -291,6 +301,7 @@ def resolve_payment(ctx, payment_id, actor, decision, reason):
             elif not _sell(c, order, from_reserved=False):
                 raise Conflict("seats are no longer available; choose refund")
             c.execute("UPDATE orders_orders SET status=?,updated_at=? WHERE id=?", (PAID, iso(now), order["id"]))
+            _convert_reservation(c, order["id"], now)
             c.execute("UPDATE orders_payments SET status=?,updated_at=? WHERE id=?", (P_CONFIRMED, iso(now), payment_id))
             emit(c, now, "PaymentConfirmed", _confirm_event(order, payment_id, True))
         else:

@@ -1,4 +1,8 @@
 """Клиенты соседних систем. В демо за ними стоят моки (каталог и платёжный провайдер)."""
+import logging
+import threading
+import time
+
 import requests
 
 from .errors import CatalogUnavailable, NotFound, ProviderUnavailable
@@ -40,3 +44,44 @@ class PaymentProviderClient:
 
     def refund(self, refund_id, provider_payment_id, amount_minor):
         return self._post(f"/payments/{provider_payment_id}/refunds", {"refund_id": refund_id, "amount_minor": amount_minor}, refund_id)
+
+
+log = logging.getLogger("ticket_order.cache")
+
+
+class CachedCatalog:
+    """Кэш тарифов в памяти процесса. Тарифы читаются часто и меняются редко.
+    - TTL: свежая запись отдаётся без обращения к Catalog;
+    - защита от «давки»: при истечении TTL к Catalog идёт один запрос на ключ, остальные ждут его результат;
+    - stale-if-error: если Catalog недоступен, отдаём устаревшую запись не старше stale_ttl.
+    Цена в заказе фиксируется из кэша, поэтому изменение тарифа применяется с задержкой до TTL (30 с по умолчанию)."""
+
+    def __init__(self, inner, ttl=30.0, stale_ttl=300.0, clock=time.monotonic):
+        self.inner, self.ttl, self.stale_ttl, self.clock = inner, ttl, stale_ttl, clock
+        self.items, self.locks, self.guard = {}, {}, threading.Lock()
+        self.hits = self.misses = self.stale_served = 0
+
+    def get_tariff(self, edition_id, tariff_id):
+        key = (edition_id, tariff_id)
+        item = self.items.get(key)
+        if item and self.clock() - item[1] < self.ttl:
+            self.hits += 1
+            return dict(item[0])
+        with self.guard:
+            lock = self.locks.setdefault(key, threading.Lock())
+        with lock:
+            item = self.items.get(key)
+            if item and self.clock() - item[1] < self.ttl:  # пока ждали, другой поток уже обновил
+                self.hits += 1
+                return dict(item[0])
+            self.misses += 1
+            try:
+                value = self.inner.get_tariff(edition_id, tariff_id)
+            except CatalogUnavailable:
+                if item and self.clock() - item[1] < self.stale_ttl:
+                    self.stale_served += 1
+                    log.warning("catalog unavailable, serving stale tariff %s", key)
+                    return dict(item[0])
+                raise
+            self.items[key] = (value, self.clock())
+            return dict(value)

@@ -51,9 +51,9 @@ class HttpIntegrationTests(unittest.TestCase):
         cls.cat, cls.pay = f"http://127.0.0.1:{cat_port}", f"http://127.0.0.1:{pay_port}"
         cls.svc = f"http://127.0.0.1:{svc_port}"
         cls.servers = [serve(mock_catalog.create_app(offline_limit=3), cat_port),
-                       serve(mock_payment.create_app(webhook_url=cls.svc + "/payments/webhook"), pay_port)]
+                       serve(mock_payment.create_app(webhook_url=cls.svc + "/payments/webhook", webhook_secret="whsec-integration"), pay_port)]
         settings = Settings(db_path=os.path.join(tempfile.mkdtemp(), "i.db"), catalog_url=cls.cat, payment_url=cls.pay,
-                            worker_interval_seconds=0.05, refund_backoff_base_seconds=0, refund_backoff_max_seconds=0)
+                            auth_mode="headers", webhook_secret="whsec-integration", worker_interval_seconds=0.05, refund_backoff_base_seconds=0, refund_backoff_max_seconds=0)
         cls.ctx = build_context(settings)
         cls.servers.append(serve(create_app(cls.ctx), svc_port))
         cls.worker = WorkerThread(cls.ctx)

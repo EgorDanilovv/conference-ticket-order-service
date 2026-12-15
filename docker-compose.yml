@@ -1,3 +1,4 @@
+# Демо-секреты ниже нужны только для запуска на своём компьютере. Для любого другого окружения задайте свои значения.
 services:
   ticket-order:
     build: .
@@ -5,10 +6,19 @@ services:
     environment:
       CATALOG_URL: http://mock-catalog:8101
       PAYMENT_URL: http://mock-payment:8102
+      AUTH_MODE: jwt
+      JWT_SECRET: ${JWT_SECRET:-demo-jwt-secret-change-me-0123456789abcdef}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-demo-webhook-secret-change-me}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-demo-internal-token}
+      DEMO_MODE: "1"                              # Swagger: мок Identity и /demo/* (в продакшене выключить)
+      IDENTITY_DB_PATH: /data/identity.db
+      DEMO_SUPPORT_EMAIL: support@demo.test
+      DEMO_SUPPORT_PASSWORD: ${DEMO_SUPPORT_PASSWORD:-Support-demo-2026!}
       REFUND_BACKOFF_BASE_SECONDS: "2"
       REFUND_BACKOFF_MAX_SECONDS: "10"
       WORKER_INTERVAL_SECONDS: "0.5"
-      # RABBIT_URL: amqp://guest:guest@rabbitmq:5672/   # раскомментировать вместе с сервисом rabbitmq ниже
+      # RABBIT_URL: amqp://guest:guest@rabbitmq:5672/   # вместе с сервисом rabbitmq ниже
+      # KAFKA_BOOTSTRAP: kafka:9092                     # нужен confluent-kafka и брокер Kafka
     volumes: ["ticket-order-data:/data"]
     depends_on: [mock-catalog, mock-payment]
   mock-catalog:
@@ -19,7 +29,10 @@ services:
   mock-payment:
     build: .
     command: python -m mocks.payment_provider
-    environment: {PORT: "8102", SERVICE_WEBHOOK_URL: "http://ticket-order:8000/payments/webhook"}
+    environment:
+      PORT: "8102"
+      SERVICE_WEBHOOK_URL: http://ticket-order:8000/payments/webhook
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-demo-webhook-secret-change-me}
     ports: ["8102:8102"]
   # rabbitmq:
   #   image: rabbitmq:3-management
